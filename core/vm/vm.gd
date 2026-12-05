@@ -15,6 +15,20 @@ var _bytecode: Dictionary = {}
 var _loaded: bool = false
 var _initialized: bool = false
 
+# Cached bytecode arrays for fast per-tick dispatch
+var _ops: PackedInt32Array = PackedInt32Array()
+var _arg_a: PackedInt32Array = PackedInt32Array()
+var _arg_b: PackedInt32Array = PackedInt32Array()
+var _lines: PackedInt32Array = PackedInt32Array()
+var _consts: Array = []
+var _strings: PackedStringArray = PackedStringArray()
+var _functions: Array = []
+var _telemetry_names: PackedStringArray = PackedStringArray()
+var _telemetry_buf: PackedFloat64Array = PackedFloat64Array()
+var _init_entry_ip: int = -1
+var _on_tick_entry_ip: int = 0
+var _on_tick_local_count: int = 0
+
 var _globals: Array = []
 var _last_thrust: Dictionary = _zero_thrust()
 var _debug_log: Array[Dictionary] = []
@@ -37,6 +51,19 @@ func load_bytecode(bytecode: Dictionary) -> bool:
 		_loaded = false
 		return false
 	_bytecode = bytecode
+	_ops = bytecode["ops"]
+	_arg_a = bytecode["arg_a"]
+	_arg_b = bytecode["arg_b"]
+	_lines = bytecode["lines"]
+	_consts = bytecode["consts"]
+	_strings = bytecode["strings"]
+	_functions = bytecode["functions"]
+	_telemetry_names = bytecode["telemetry_names"]
+	_telemetry_buf.resize(_telemetry_names.size())
+	_init_entry_ip = int(bytecode["init_entry_ip"])
+	var on_tick_desc: Dictionary = _functions[int(bytecode["on_tick_func_id"])]
+	_on_tick_entry_ip = int(on_tick_desc["entry_ip"])
+	_on_tick_local_count = int(on_tick_desc["local_count"])
 	_loaded = true
 	reset()
 	return true
@@ -112,12 +139,11 @@ func execute_tick(telemetry: Dictionary = {}, tick: int = -1) -> Dictionary:
 
 	# Phase A: Initialize top-level persistent variables once on first tick.
 	if not _initialized:
-		var init_entry_ip: int = int(_bytecode["init_entry_ip"])
-		if init_entry_ip >= 0:
+		if _init_entry_ip >= 0:
 			var staged_init_globals: Array = _globals.duplicate()
 			var dummy_thrust: PackedFloat64Array = PackedFloat64Array([0.0, 0.0, 0.0, 0.0, 0.0])
 			var init_res: Dictionary = _run_chunk(
-				init_entry_ip,
+				_init_entry_ip,
 				[],
 				staged_init_globals,
 				dummy_thrust,
@@ -140,12 +166,10 @@ func execute_tick(telemetry: Dictionary = {}, tick: int = -1) -> Dictionary:
 	# Phase B: Execute on_tick() with atomic staging for persistent vars and thrust.
 	var staged_globals: Array = _globals.duplicate()
 	var staged_thrust: PackedFloat64Array = PackedFloat64Array([0.0, 0.0, 0.0, 0.0, 0.0])
-	var on_tick_id: int = int(_bytecode["on_tick_func_id"])
-	var on_tick_desc: Dictionary = _bytecode["functions"][on_tick_id]
 
 	var initial_locals: Array = []
-	initial_locals.resize(int(on_tick_desc["local_count"]))
-	for i in range(initial_locals.size()):
+	initial_locals.resize(_on_tick_local_count)
+	for i in range(_on_tick_local_count):
 		initial_locals[i] = 0.0
 
 	var frames: Array[Dictionary] = [{
@@ -154,7 +178,7 @@ func execute_tick(telemetry: Dictionary = {}, tick: int = -1) -> Dictionary:
 	}]
 
 	var tick_res: Dictionary = _run_chunk(
-		int(on_tick_desc["entry_ip"]),
+		_on_tick_entry_ip,
 		frames,
 		staged_globals,
 		staged_thrust,
@@ -192,20 +216,18 @@ func execute_tick(telemetry: Dictionary = {}, tick: int = -1) -> Dictionary:
 
 
 func _build_telemetry_array(telemetry: Dictionary, current_tick: int) -> PackedFloat64Array:
-	var names: PackedStringArray = _bytecode["telemetry_names"]
-	var arr: PackedFloat64Array = PackedFloat64Array()
-	arr.resize(names.size())
-	for i in range(names.size()):
-		var key: String = names[i]
+	var n: int = _telemetry_names.size()
+	for i in range(n):
+		var key: String = _telemetry_names[i]
 		if telemetry.has(key):
 			var raw: Variant = telemetry[key]
 			var v: float = float(raw) if (typeof(raw) == TYPE_FLOAT or typeof(raw) == TYPE_INT) else 0.0
-			arr[i] = 0.0 if (is_nan(v) or is_inf(v)) else v
+			_telemetry_buf[i] = 0.0 if (is_nan(v) or is_inf(v)) else v
 		elif key == "tick":
-			arr[i] = float(current_tick)
+			_telemetry_buf[i] = float(current_tick)
 		else:
-			arr[i] = 0.0
-	return arr
+			_telemetry_buf[i] = 0.0
+	return _telemetry_buf
 
 
 func _run_chunk(
@@ -217,44 +239,47 @@ func _run_chunk(
 	current_tick: int,
 	ops_state: Dictionary
 ) -> Dictionary:
-	var ops: PackedInt32Array = _bytecode["ops"]
-	var arg_a: PackedInt32Array = _bytecode["arg_a"]
-	var arg_b: PackedInt32Array = _bytecode["arg_b"]
-	var lines: PackedInt32Array = _bytecode["lines"]
-	var consts: Array = _bytecode["consts"]
-	var strings: PackedStringArray = _bytecode["strings"]
-	var functions: Array = _bytecode["functions"]
+	var ops: PackedInt32Array = _ops
+	var arg_a: PackedInt32Array = _arg_a
+	var arg_b: PackedInt32Array = _arg_b
+	var lines: PackedInt32Array = _lines
+	var consts: Array = _consts
+	var strings: PackedStringArray = _strings
+	var functions: Array = _functions
 
 	var stack: Array = []
 	var ip: int = start_ip
 	var ops_len: int = ops.size()
+	var ops_used: int = int(ops_state["ops_used"])
+	var cur_locals: Array = frames[frames.size() - 1]["locals"] if not frames.is_empty() else []
 
 	while ip >= 0 and ip < ops_len:
-		var line: int = lines[ip]
-		var ops_used: int = int(ops_state["ops_used"]) + 1
-		ops_state["ops_used"] = ops_used
+		ops_used += 1
 		if ops_used > MAX_OPS_PER_TICK:
+			ops_state["ops_used"] = ops_used
 			return _make_fault_result(
 				current_tick,
-				line,
+				lines[ip],
 				"GAS_LIMIT",
 				"Execution exceeded per-tick gas limit of %d ops." % MAX_OPS_PER_TICK
 			)
 
 		var op: int = ops[ip]
 		var a: int = arg_a[ip]
-		var b: int = arg_b[ip]
+		var cur_ip: int = ip
 		ip += 1
 
 		match op:
 			Op.CONST:
 				if stack.size() >= MAX_VALUE_STACK:
-					return _make_fault_result(current_tick, line, "STACK_OVERFLOW", "Operand stack overflow.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "STACK_OVERFLOW", "Operand stack overflow.")
 				stack.append(consts[a])
 
 			Op.LOAD_GLOBAL:
 				if stack.size() >= MAX_VALUE_STACK:
-					return _make_fault_result(current_tick, line, "STACK_OVERFLOW", "Operand stack overflow.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "STACK_OVERFLOW", "Operand stack overflow.")
 				stack.append(staged_globals[a])
 
 			Op.STORE_GLOBAL:
@@ -262,15 +287,17 @@ func _run_chunk(
 
 			Op.LOAD_LOCAL:
 				if stack.size() >= MAX_VALUE_STACK:
-					return _make_fault_result(current_tick, line, "STACK_OVERFLOW", "Operand stack overflow.")
-				stack.append(frames[frames.size() - 1]["locals"][a])
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "STACK_OVERFLOW", "Operand stack overflow.")
+				stack.append(cur_locals[a])
 
 			Op.STORE_LOCAL:
-				frames[frames.size() - 1]["locals"][a] = stack.pop_back()
+				cur_locals[a] = stack.pop_back()
 
 			Op.LOAD_TELEMETRY:
 				if stack.size() >= MAX_VALUE_STACK:
-					return _make_fault_result(current_tick, line, "STACK_OVERFLOW", "Operand stack overflow.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "STACK_OVERFLOW", "Operand stack overflow.")
 				stack.append(telemetry_values[a])
 
 			Op.POP:
@@ -280,7 +307,8 @@ func _run_chunk(
 				var rhs: Variant = stack.pop_back()
 				var lhs: Variant = stack.pop_back()
 				if typeof(lhs) != TYPE_FLOAT or typeof(rhs) != TYPE_FLOAT:
-					return _make_fault_result(current_tick, line, "TYPE_ERROR", "Arithmetic operator requires float operands.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "Arithmetic operator requires float operands.")
 				var lf: float = lhs
 				var rf: float = rhs
 				var res: float = 0.0
@@ -293,33 +321,39 @@ func _run_chunk(
 						res = lf * rf
 					Op.DIV:
 						if rf == 0.0:
-							return _make_fault_result(current_tick, line, "DIV_BY_ZERO", "Division by zero.")
+							ops_state["ops_used"] = ops_used
+							return _make_fault_result(current_tick, lines[cur_ip], "DIV_BY_ZERO", "Division by zero.")
 						res = lf / rf
 					Op.MOD:
 						if rf == 0.0:
-							return _make_fault_result(current_tick, line, "DIV_BY_ZERO", "Modulo by zero.")
+							ops_state["ops_used"] = ops_used
+							return _make_fault_result(current_tick, lines[cur_ip], "DIV_BY_ZERO", "Modulo by zero.")
 						res = fmod(lf, rf)
 				if is_nan(res) or is_inf(res):
-					return _make_fault_result(current_tick, line, "NAN_INF", "Arithmetic operation produced NaN or Inf.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "NAN_INF", "Arithmetic operation produced NaN or Inf.")
 				stack.append(res)
 
 			Op.NEG:
 				var val: Variant = stack.pop_back()
 				if typeof(val) != TYPE_FLOAT:
-					return _make_fault_result(current_tick, line, "TYPE_ERROR", "Unary '-' requires a float operand.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "Unary '-' requires a float operand.")
 				stack.append(-float(val))
 
 			Op.NOT:
 				var val: Variant = stack.pop_back()
 				if typeof(val) != TYPE_BOOL:
-					return _make_fault_result(current_tick, line, "TYPE_ERROR", "Unary 'not' requires a bool operand.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "Unary 'not' requires a bool operand.")
 				stack.append(not bool(val))
 
 			Op.EQ, Op.NEQ:
 				var rhs: Variant = stack.pop_back()
 				var lhs: Variant = stack.pop_back()
 				if typeof(lhs) != typeof(rhs):
-					return _make_fault_result(current_tick, line, "TYPE_ERROR", "Equality comparison requires operands of matching type.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "Equality comparison requires operands of matching type.")
 				var is_equal: bool = (lhs == rhs)
 				stack.append(is_equal if op == Op.EQ else (not is_equal))
 
@@ -327,7 +361,8 @@ func _run_chunk(
 				var rhs: Variant = stack.pop_back()
 				var lhs: Variant = stack.pop_back()
 				if typeof(lhs) != TYPE_FLOAT or typeof(rhs) != TYPE_FLOAT:
-					return _make_fault_result(current_tick, line, "TYPE_ERROR", "Ordering comparison requires float operands.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "Ordering comparison requires float operands.")
 				var lf: float = lhs
 				var rf: float = rhs
 				match op:
@@ -346,14 +381,16 @@ func _run_chunk(
 			Op.JUMP_IF_FALSE:
 				var cond: Variant = stack.pop_back()
 				if typeof(cond) != TYPE_BOOL:
-					return _make_fault_result(current_tick, line, "TYPE_ERROR", "Condition must evaluate to bool.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "Condition must evaluate to bool.")
 				if not bool(cond):
 					ip = a
 
 			Op.JUMP_IF_FALSE_KEEP:
 				var cond: Variant = stack[stack.size() - 1]
 				if typeof(cond) != TYPE_BOOL:
-					return _make_fault_result(current_tick, line, "TYPE_ERROR", "Logical 'and' requires bool operands.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "Logical 'and' requires bool operands.")
 				if not bool(cond):
 					ip = a
 				else:
@@ -362,7 +399,8 @@ func _run_chunk(
 			Op.JUMP_IF_TRUE_KEEP:
 				var cond: Variant = stack[stack.size() - 1]
 				if typeof(cond) != TYPE_BOOL:
-					return _make_fault_result(current_tick, line, "TYPE_ERROR", "Logical 'or' requires bool operands.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "Logical 'or' requires bool operands.")
 				if bool(cond):
 					ip = a
 				else:
@@ -371,16 +409,19 @@ func _run_chunk(
 			Op.ASSERT_BOOL:
 				var top: Variant = stack[stack.size() - 1]
 				if typeof(top) != TYPE_BOOL:
-					return _make_fault_result(current_tick, line, "TYPE_ERROR", "Logical operator requires bool operands.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "Logical operator requires bool operands.")
 
 			Op.CALL:
 				if frames.size() >= MAX_CALL_DEPTH:
+					ops_state["ops_used"] = ops_used
 					return _make_fault_result(
 						current_tick,
-						line,
+						lines[cur_ip],
 						"STACK_OVERFLOW",
 						"Call stack exceeded maximum depth of %d." % MAX_CALL_DEPTH
 					)
+				var b: int = arg_b[cur_ip]
 				var fn_desc: Dictionary = functions[a]
 				var local_count: int = int(fn_desc["local_count"])
 				var new_locals: Array = []
@@ -393,6 +434,7 @@ func _run_chunk(
 					"return_ip": ip,
 					"locals": new_locals,
 				})
+				cur_locals = new_locals
 				ip = int(fn_desc["entry_ip"])
 
 			Op.RETURN:
@@ -400,24 +442,30 @@ func _run_chunk(
 				var finished_frame: Dictionary = frames.pop_back()
 				var return_ip: int = int(finished_frame["return_ip"])
 				if return_ip < 0:
+					ops_state["ops_used"] = ops_used
 					return {"ok": true, "fault": null}
 				if stack.size() >= MAX_VALUE_STACK:
-					return _make_fault_result(current_tick, line, "STACK_OVERFLOW", "Operand stack overflow.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "STACK_OVERFLOW", "Operand stack overflow.")
+				cur_locals = frames[frames.size() - 1]["locals"] if not frames.is_empty() else []
 				stack.append(ret_val)
 				ip = return_ip
 
 			Op.CALL_BUILTIN:
+				var b: int = arg_b[cur_ip]
 				var args: PackedFloat64Array = PackedFloat64Array()
 				args.resize(b)
 				for arg_idx in range(b - 1, -1, -1):
 					var raw_arg: Variant = stack.pop_back()
 					if typeof(raw_arg) != TYPE_FLOAT:
-						return _make_fault_result(current_tick, line, "TYPE_ERROR", "Math function requires float arguments.")
+						ops_state["ops_used"] = ops_used
+						return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "Math function requires float arguments.")
 					args[arg_idx] = float(raw_arg)
 
 				var math_res: float = _eval_math_builtin(a, args)
 				if is_nan(math_res) or is_inf(math_res):
-					return _make_fault_result(current_tick, line, "NAN_INF", "Math function produced NaN or Inf.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "NAN_INF", "Math function produced NaN or Inf.")
 				stack.append(math_res)
 
 			Op.SET_THRUST:
@@ -430,36 +478,43 @@ func _run_chunk(
 				for idx in range(5):
 					var v: Variant = vals[idx]
 					if typeof(v) != TYPE_FLOAT:
-						return _make_fault_result(current_tick, line, "TYPE_ERROR", "'set_thrust' requires 5 float arguments.")
+						ops_state["ops_used"] = ops_used
+						return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "'set_thrust' requires 5 float arguments.")
 					var fv: float = v
 					if is_nan(fv) or is_inf(fv):
-						return _make_fault_result(current_tick, line, "NAN_INF", "'set_thrust' received NaN or Inf.")
+						ops_state["ops_used"] = ops_used
+						return _make_fault_result(current_tick, lines[cur_ip], "NAN_INF", "'set_thrust' received NaN or Inf.")
 					staged_thrust[idx] = clampf(fv, 0.0, 1.0)
 				stack.append(0.0)
 
 			Op.DEBUG:
 				var debug_val: Variant = stack.pop_back()
 				if typeof(debug_val) != TYPE_FLOAT and typeof(debug_val) != TYPE_BOOL:
-					return _make_fault_result(current_tick, line, "TYPE_ERROR", "'debug' requires a scalar float or bool value.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "'debug' requires a scalar float or bool value.")
 				if typeof(debug_val) == TYPE_FLOAT and (is_nan(float(debug_val)) or is_inf(float(debug_val))):
-					return _make_fault_result(current_tick, line, "NAN_INF", "'debug' received NaN or Inf.")
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(current_tick, lines[cur_ip], "NAN_INF", "'debug' received NaN or Inf.")
 				var dbg_count: int = int(ops_state["debug_count"])
 				if dbg_count < MAX_DEBUG_PER_TICK:
 					ops_state["debug_count"] = dbg_count + 1
 					_push_debug({
 						"tick": current_tick,
-						"line": line,
+						"line": lines[cur_ip],
 						"label": strings[a],
 						"value": debug_val,
 					})
 				stack.append(0.0)
 
 			Op.HALT:
+				ops_state["ops_used"] = ops_used
 				return {"ok": true, "fault": null}
 
 			_:
-				return _make_fault_result(current_tick, line, "INVALID_OPCODE", "Unknown bytecode opcode %d." % op)
+				ops_state["ops_used"] = ops_used
+				return _make_fault_result(current_tick, lines[cur_ip], "INVALID_OPCODE", "Unknown bytecode opcode %d." % op)
 
+	ops_state["ops_used"] = ops_used
 	return {"ok": true, "fault": null}
 
 

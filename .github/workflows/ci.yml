@@ -11,10 +11,11 @@ permissions:
 
 env:
   GODOT_VERSION: "4.7.1-stable"
+  GODOT_TEMPLATE_DIR: "4.7.1.stable"
 
 jobs:
   tier1:
-    name: Tier 1 — Filename Lint & Headless Tests
+    name: Tier 1 — Filename Lint & Headless Gate
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
@@ -31,14 +32,14 @@ jobs:
         run: python3 tools/lint_filenames.py
 
       - name: Cache Godot headless binary
-        id: cache-godot
+        id: cache-godot-t1
         uses: actions/cache@v4.2.3
         with:
           path: ~/.local/share/godot-ci
           key: godot-linux-x86_64-${{ env.GODOT_VERSION }}
 
       - name: Download pinned Godot binary
-        if: steps.cache-godot.outputs.cache-hit != 'true'
+        if: steps.cache-godot-t1.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p ~/.local/share/godot-ci
@@ -54,3 +55,117 @@ jobs:
           set -euo pipefail
           GODOT_BIN="$HOME/.local/share/godot-ci/Godot_v${GODOT_VERSION}_linux.x86_64"
           "$GODOT_BIN" --headless --path . --script res://tests/tier1/run_tier1.gd
+
+  tier2:
+    name: Tier 2 — 100-Seed Solvability Oracle & Fuzzer
+    if: github.event_name == 'workflow_dispatch'
+    needs: [tier1]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Cache Godot headless binary
+        id: cache-godot-t2
+        uses: actions/cache@v4.2.3
+        with:
+          path: ~/.local/share/godot-ci
+          key: godot-linux-x86_64-${{ env.GODOT_VERSION }}
+
+      - name: Download pinned Godot binary
+        if: steps.cache-godot-t2.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.local/share/godot-ci
+          ZIP_NAME="Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/${ZIP_NAME}"
+          curl -fSL "$URL" -o "/tmp/${ZIP_NAME}"
+          unzip -q -o "/tmp/${ZIP_NAME}" -d ~/.local/share/godot-ci
+          chmod +x ~/.local/share/godot-ci/"Godot_v${GODOT_VERSION}_linux.x86_64"
+          rm -f "/tmp/${ZIP_NAME}"
+
+      - name: Run Tier 2 100-seed oracle and 1,000-input fuzzer
+        run: |
+          set -euo pipefail
+          GODOT_BIN="$HOME/.local/share/godot-ci/Godot_v${GODOT_VERSION}_linux.x86_64"
+          "$GODOT_BIN" --headless --path . --script res://tests/tier2/run_tier2.gd
+
+  tier3:
+    name: Tier 3 — Web Export & Playwright COOP/COEP E2E
+    if: github.event_name == 'workflow_dispatch'
+    needs: [tier1]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Cache Godot headless binary
+        id: cache-godot-t3
+        uses: actions/cache@v4.2.3
+        with:
+          path: ~/.local/share/godot-ci
+          key: godot-linux-x86_64-${{ env.GODOT_VERSION }}
+
+      - name: Download pinned Godot binary
+        if: steps.cache-godot-t3.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.local/share/godot-ci
+          ZIP_NAME="Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/${ZIP_NAME}"
+          curl -fSL "$URL" -o "/tmp/${ZIP_NAME}"
+          unzip -q -o "/tmp/${ZIP_NAME}" -d ~/.local/share/godot-ci
+          chmod +x ~/.local/share/godot-ci/"Godot_v${GODOT_VERSION}_linux.x86_64"
+          rm -f "/tmp/${ZIP_NAME}"
+
+      - name: Cache Godot export templates
+        id: cache-templates
+        uses: actions/cache@v4.2.3
+        with:
+          path: ~/.local/share/godot/export_templates/${{ env.GODOT_TEMPLATE_DIR }}
+          key: godot-templates-${{ env.GODOT_VERSION }}
+
+      - name: Download pinned Godot export templates
+        if: steps.cache-templates.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TPZ_NAME="Godot_v${GODOT_VERSION}_export_templates.tpz"
+          URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/${TPZ_NAME}"
+          curl -fSL "$URL" -o "/tmp/${TPZ_NAME}"
+          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}"
+          unzip -q -o "/tmp/${TPZ_NAME}" -d /tmp/godot_tpl
+          mv /tmp/godot_tpl/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/"
+          rm -rf /tmp/godot_tpl "/tmp/${TPZ_NAME}"
+
+      - name: Generate headless Level 1 physics baseline
+        run: |
+          set -euo pipefail
+          GODOT_BIN="$HOME/.local/share/godot-ci/Godot_v${GODOT_VERSION}_linux.x86_64"
+          "$GODOT_BIN" --headless --path . --script res://tests/playwright/headless_baseline.gd
+
+      - name: Export Godot Web build (Compatibility + SharedArrayBuffer)
+        run: |
+          set -euo pipefail
+          mkdir -p build/web
+          GODOT_BIN="$HOME/.local/share/godot-ci/Godot_v${GODOT_VERSION}_linux.x86_64"
+          "$GODOT_BIN" --headless --path . --export-release "Web" build/web/index.html
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4.4.0
+        with:
+          node-version: "22.15.0"
+
+      - name: Install Playwright test dependencies and Chromium
+        working-directory: tests/playwright
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Run Tier 3 Playwright COOP/COEP E2E suite
+        working-directory: tests/playwright
+        run: npm run test:e2e

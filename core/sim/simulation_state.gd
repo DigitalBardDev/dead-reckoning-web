@@ -268,27 +268,30 @@ func start(level_id: String, p_seed: int, script_source: String = "") -> Diction
 	return {"ok": true}
 
 
-func step_with_script() -> Dictionary:
+func step_with_script() -> String:
 	if status != Scoring.STATUS_RUNNING:
-		return get_summary()
+		return status
 	var tel: Dictionary = _sample_telemetry()
 	var vm_res: Dictionary = vm.execute_tick(tel, tick)
 	var cmd: Dictionary = vm_res["thrust"]
-	return step_with_command(cmd)
+	return _step_with_telemetry(cmd, tel)
 
 
-func step_with_command(raw_cmd: Dictionary) -> Dictionary:
+func step_with_command(raw_cmd: Dictionary) -> String:
 	if status != Scoring.STATUS_RUNNING:
-		return get_summary()
+		return status
+	var tel: Dictionary = _sample_telemetry()
+	return _step_with_telemetry(raw_cmd, tel)
 
+
+func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 	var aero_pos_pre: Vector2 = godot_to_aero_pos(godot_pos)
 	var oob_check: Dictionary = Scoring.check_corridor_or_timeout(aero_pos_pre.x, aero_pos_pre.y, tick, level)
 	if oob_check["aborted"]:
 		status = oob_check["status"]
 		score = 0
-		return get_summary()
+		return status
 
-	var tel: Dictionary = _sample_telemetry()
 	last_telemetry = tel
 	var cmd: Dictionary = ThrusterCommand.from_dict(raw_cmd)
 	recorder.record(tick, cmd)
@@ -351,7 +354,7 @@ func step_with_command(raw_cmd: Dictionary) -> Dictionary:
 			score = int(td["score"])
 			godot_vel = Vector2.ZERO
 			godot_ang_vel = 0.0
-			return get_summary()
+			return status
 		else:
 			var impact_speed: float = aero_vel.length()
 			var hit: Dictionary = Scoring.evaluate_off_pad_contact(
@@ -367,13 +370,13 @@ func step_with_command(raw_cmd: Dictionary) -> Dictionary:
 				score = 0
 				godot_vel = Vector2.ZERO
 				godot_ang_vel = 0.0
-				return get_summary()
+				return status
 			# Elastic bounce damped slightly on off-pad impact
 			godot_vel.y = -absf(godot_vel.y) * 0.35
 			godot_vel.x *= 0.8
 
 	tick += 1
-	return get_summary()
+	return status
 
 
 func _sample_telemetry() -> Dictionary:

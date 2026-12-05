@@ -1,83 +1,71 @@
 extends SceneTree
 
-# Computes the exact headless Godot PhysicsServer2D baseline for Level 1 (seed=1001)
-# using the same SimulationController + RigidBody2D Lander + StarterTemplate as the Web build.
+# Computes the exact headless baseline for Level 1 (default seed 1001) and verifies Level 3 (default seed 3037)
+# using the same SimulationController + StarterTemplate + ScoreVerifier as the Web build.
 # Writes JSON to res://build/headless_baseline.json for Tier 3 Playwright parity verification.
 
+const LevelDefinitions = preload("res://core/sim/level_definitions.gd")
 const SimControllerScript = preload("res://core/sim/simulation_controller.gd")
 const StarterTemplate = preload("res://core/sim/starter_template.gd")
 const Scoring = preload("res://core/sim/scoring.gd")
+const ScoreVerifier = preload("res://core/sim/score_verifier.gd")
 
-const TARGET_LEVEL: String = "calibration"
-const TARGET_SEED: int = 1001
-const MAX_WAIT_FRAMES: int = 7500
 const OUTPUT_PATH: String = "res://build/headless_baseline.json"
 
-var _started: bool = false
-var _finished: bool = false
-var _sim_ctrl: Node2D = null
-var _summary: Dictionary = {}
-var _frames: int = 0
+var _ran: bool = false
 
 
 func _process(_delta: float) -> bool:
-	if not _started:
-		_started = true
-		Engine.max_physics_steps_per_frame = 32
-		Engine.time_scale = 8.0
+	if _ran:
+		return true
+	_ran = true
 
-		_sim_ctrl = SimControllerScript.new()
-		root.add_child(_sim_ctrl)
-		_sim_ctrl.run_finished.connect(_on_run_finished)
-		var res: Dictionary = _sim_ctrl.start_run(
-			TARGET_LEVEL,
-			TARGET_SEED,
-			SimControllerScript.MODE_AUTOPILOT,
-			StarterTemplate.LEVEL_1_STARTER
-		)
-		if not res["ok"]:
-			printerr("[BASELINE] FAIL: Failed to start Level 1 run: %s" % str(res))
-			quit(1)
-			return true
-		return false
-
-	_frames += 1
-	if _finished:
-		return _write_and_exit()
-
-	if _frames > MAX_WAIT_FRAMES:
-		printerr("[BASELINE] FAIL: Timed out waiting for Level 1 headless physics run to finish.")
-		_cleanup()
+	var l1_seed: int = LevelDefinitions.get_default_seed("calibration")
+	var l1_summary: Dictionary = _run_controller_baseline("calibration", l1_seed, StarterTemplate.LEVEL_1_STARTER)
+	if l1_summary.is_empty():
 		quit(1)
 		return true
 
-	return false
+	var l3_seed: int = LevelDefinitions.get_default_seed("takeoff_obstacle")
+	var l3_summary: Dictionary = _run_controller_baseline("takeoff_obstacle", l3_seed, StarterTemplate.LEVEL_3_STARTER)
+	if l3_summary.is_empty():
+		quit(1)
+		return true
 
-
-func _on_run_finished(summary: Dictionary) -> void:
-	_summary = summary.duplicate(true)
-	_finished = true
-
-
-func _write_and_exit() -> bool:
-	_cleanup()
-	if str(_summary.get("status", "")) != Scoring.STATUS_LANDED:
-		printerr("[BASELINE] FAIL: Expected LANDED, got %s" % str(_summary.get("status", "")))
+	if str(l3_summary["liftoff_state"]) != Scoring.LIFTOFF_CLEARED:
+		printerr("[BASELINE] FAIL: Level 3 baseline did not reach LIFTOFF_CLEARED.")
 		quit(1)
 		return true
 
 	var payload: Dictionary = {
-		"level_id": TARGET_LEVEL,
-		"seed": TARGET_SEED,
+		"level_id": "calibration",
+		"seed": l1_seed,
 		"mode": "autopilot",
 		"script": StarterTemplate.LEVEL_1_STARTER,
-		"status": str(_summary["status"]),
-		"display_status": str(_summary["display_status"]),
-		"tick": int(_summary["tick"]),
-		"score": int(_summary["score"]),
-		"fuel": float(_summary["fuel"]),
-		"hull_damage": float(_summary["hull_damage"]),
-		"hash": str(_summary["hash"]),
+		"status": str(l1_summary["status"]),
+		"display_status": str(l1_summary["display_status"]),
+		"liftoff_state": str(l1_summary["liftoff_state"]),
+		"tick": int(l1_summary["tick"]),
+		"score": int(l1_summary["score"]),
+		"fuel": float(l1_summary["fuel"]),
+		"hull_damage": float(l1_summary["hull_damage"]),
+		"hash": str(l1_summary["run_hash"]),
+		"run_hash": str(l1_summary["run_hash"]),
+		"verification_verdict": str(l1_summary["verification"]["verdict"]),
+		"level3_baseline": {
+			"level_id": "takeoff_obstacle",
+			"seed": l3_seed,
+			"mode": "autopilot",
+			"script": StarterTemplate.LEVEL_3_STARTER,
+			"status": str(l3_summary["status"]),
+			"display_status": str(l3_summary["display_status"]),
+			"liftoff_state": str(l3_summary["liftoff_state"]),
+			"wind_zone": str(l3_summary["wind_zone"]),
+			"tick": int(l3_summary["tick"]),
+			"score": int(l3_summary["score"]),
+			"run_hash": str(l3_summary["run_hash"]),
+			"verification_verdict": str(l3_summary["verification"]["verdict"]),
+		},
 	}
 
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path("res://build"))
@@ -89,21 +77,59 @@ func _write_and_exit() -> bool:
 	f.store_string(JSON.stringify(payload, "\t") + "\n")
 	f.close()
 
-	print("[BASELINE] PASS: level=%s seed=%d status=%s tick=%d score=%d hash=%s" % [
+	print("[BASELINE] PASS L1: level=%s seed=%d status=%s tick=%d score=%d verify=%s hash=%s" % [
 		payload["level_id"],
 		payload["seed"],
 		payload["status"],
 		payload["tick"],
 		payload["score"],
-		payload["hash"],
+		payload["verification_verdict"],
+		payload["run_hash"],
+	])
+	print("[BASELINE] PASS L3: level=%s seed=%d status=%s liftoff=%s wind_zone=%s tick=%d score=%d verify=%s" % [
+		payload["level3_baseline"]["level_id"],
+		payload["level3_baseline"]["seed"],
+		payload["level3_baseline"]["status"],
+		payload["level3_baseline"]["liftoff_state"],
+		payload["level3_baseline"]["wind_zone"],
+		payload["level3_baseline"]["tick"],
+		payload["level3_baseline"]["score"],
+		payload["level3_baseline"]["verification_verdict"],
 	])
 	quit(0)
 	return true
 
 
-func _cleanup() -> void:
-	Engine.time_scale = 1.0
-	if _sim_ctrl != null:
-		root.remove_child(_sim_ctrl)
-		_sim_ctrl.free()
-		_sim_ctrl = null
+func _run_controller_baseline(level_id: String, seed_val: int, script_src: String) -> Dictionary:
+	var ctrl: Node2D = SimControllerScript.new()
+	root.add_child(ctrl)
+	var start_res: Dictionary = ctrl.start_run(level_id, seed_val, SimControllerScript.MODE_AUTOPILOT, script_src)
+	if not start_res["ok"]:
+		printerr("[BASELINE] FAIL: Failed to start %s seed %d: %s" % [level_id, seed_val, str(start_res)])
+		root.remove_child(ctrl)
+		ctrl.free()
+		return {}
+
+	for _t in range(LevelDefinitions.MAX_TICKS + 1):
+		if not ctrl.is_running():
+			break
+		ctrl.step_one_tick()
+
+	var summary: Dictionary = ctrl.get_run_summary()
+	var ver: Dictionary = ctrl.get_last_verification()
+	root.remove_child(ctrl)
+	ctrl.free()
+
+	if str(summary.get("status", "")) != Scoring.STATUS_LANDED:
+		printerr("[BASELINE] FAIL: %s seed %d expected LANDED, got %s" % [level_id, seed_val, str(summary.get("status", ""))])
+		return {}
+	if str(ver.get("verdict", "")) != ScoreVerifier.RESULT_VERIFIED:
+		printerr("[BASELINE] FAIL: %s seed %d verification expected VERIFIED, got %s (%s)" % [
+			level_id,
+			seed_val,
+			str(ver.get("verdict", "")),
+			str(ver.get("reasons", [])),
+		])
+		return {}
+
+	return summary

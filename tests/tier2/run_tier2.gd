@@ -5,6 +5,8 @@ const DslVm = preload("res://core/vm/vm.gd")
 const LevelDefinitions = preload("res://core/sim/level_definitions.gd")
 const Scoring = preload("res://core/sim/scoring.gd")
 const SimState = preload("res://core/sim/simulation_state.gd")
+const ScoreVerifier = preload("res://core/sim/score_verifier.gd")
+const StarterTemplate = preload("res://core/sim/starter_template.gd")
 
 const ORACLE_SEEDS_PER_LEVEL: int = 100
 const MIN_SURVIVAL_RATE: float = 0.98
@@ -13,53 +15,89 @@ const FUZZ_TICKS_PER_PROGRAM: int = 60
 const FUZZ_SEED: int = 20260401
 const MAX_MS_PER_FUZZ_CASE: int = 500
 
-# Tuned closed-loop PID/PD reference autopilot written in the custom DSL.
-# Handles calm (Level 1), steady crosswind (Level 2), and altitude-sheared turbulence (Level 3).
+# Unified closed-loop PID/PD oracle script in the custom DSL handling:
+# - Level 1 (1g, 0 wind, pronounced elevation ridges)
+# - Level 2 (3g, steady crosswind breeze)
+# - Level 3 (1.5g, launch-pad liftoff -> climb -> obstacle maneuver -> localized pad wind)
 const ORACLE_AUTOPILOT_SCRIPT: String = """
-let int_vx = 0.0
-let int_vy = 0.0
-
-fn desired_vy(alt, abs_dx) {
-	if alt > 85.0 {
-		return -32.0
-	} elif alt > 28.0 {
-		if abs_dx > 28.0 {
-			return -2.0
-		}
-		return -14.0
-	} elif alt > 8.0 {
-		if abs_dx > 14.0 {
-			return -0.5
-		}
-		return -4.5
-	}
-	return -2.2
-}
+let climbed = false
+let started_on_ground = false
+let checked_start = false
 
 fn on_tick() {
-	let abs_dx = abs(dx_to_pad)
-
-	# Horizontal pad alignment + wind feedforward + bounded integral trim
-	let max_lat_v = 26.0
-	if altitude < 30.0 {
-		max_lat_v = 8.0
+	if not checked_start {
+		checked_start = true
+		if altitude < 5.0 {
+			started_on_ground = true
+		}
 	}
-	let target_vx = clamp(dx_to_pad * 0.32, -max_lat_v, max_lat_v)
-	let err_vx = target_vx - vx
-	int_vx = clamp(int_vx + err_vx * dt, -2.0, 2.0)
-	let lat_accel = err_vx * 1.85 + int_vx * 0.35 - (wind_x / mass)
+
+	let abs_dx = abs(dx_to_pad)
+	let target_vy = -2.1
+	let target_vx = 0.0
+
+	if started_on_ground {
+		# Level 3 launch-pad liftoff -> obstacle corridor -> target pad landing
+		let cruise_y = pad_y + 245.0
+		if pos_y >= cruise_y - 16.0 {
+			climbed = true
+		}
+		if not climbed {
+			target_vy = clamp((cruise_y - pos_y) * 0.35, -8.0, 36.0)
+			target_vx = 0.0
+		} elif abs_dx > 36.0 {
+			target_vy = clamp((cruise_y - pos_y) * 0.45, -14.0, 16.0)
+			let max_vx = 48.0
+			if abs_dx < 110.0 {
+				max_vx = 16.0
+			}
+			target_vx = clamp(dx_to_pad * 0.36, -max_vx, max_vx)
+		} else {
+			target_vx = clamp(dx_to_pad * 0.28, -8.0, 8.0)
+			if altitude > 85.0 {
+				target_vy = -28.0
+			} elif altitude > 22.0 {
+				target_vy = -9.5
+			} else {
+				target_vy = -2.4
+			}
+		}
+	} else {
+		# Airborne start (Level 1 1g hills & Level 2 3g crosswind)
+		let max_vx = 42.0
+		if abs_dx < 60.0 {
+			max_vx = 14.0
+		}
+		target_vx = clamp(dx_to_pad * 0.32, -max_vx, max_vx)
+
+		if abs_dx > 42.0 {
+			let min_clr = min(altitude, min(clearance_left, clearance_right))
+			if min_clr < 70.0 {
+				target_vy = 16.0
+			} elif altitude < 105.0 {
+				target_vy = 3.0
+			} elif altitude > 200.0 {
+				target_vy = -16.0
+			} else {
+				target_vy = -2.5
+			}
+		} elif altitude > 80.0 {
+			target_vy = -26.0
+		} elif altitude > 22.0 {
+			target_vy = -9.0
+		} else {
+			target_vy = -2.4
+		}
+	}
+
+	let hover_up = (-gravity * mass - wind_y) / max_thrust_up
+	let up_cmd = clamp(hover_up + (target_vy - vy) * 0.28, 0.0, 1.0)
+
+	let lat_accel = (target_vx - vx) * 2.0 - (wind_x / mass)
 	let lat_norm = (lat_accel * mass) / max_thrust_lat
 	let right_cmd = clamp(lat_norm, 0.0, 1.0)
 	let left_cmd = clamp(-lat_norm, 0.0, 1.0)
 
-	# Vertical descent rate control + gravity/wind feedforward
-	let target_vy = desired_vy(altitude, abs_dx)
-	let err_vy = target_vy - vy
-	int_vy = clamp(int_vy + err_vy * dt, -2.0, 2.0)
-	let hover_up = (-gravity * mass - wind_y) / max_thrust_up
-	let up_cmd = clamp(hover_up + err_vy * 0.22 + int_vy * 0.05, 0.0, 1.0)
-
-	# Attitude stabilization (hold 0 deg upright)
 	let rot_cmd = (-angle * 0.10) - (angular_vel * 0.05)
 	let cw_cmd = clamp(rot_cmd, 0.0, 1.0)
 	let ccw_cmd = clamp(-rot_cmd, 0.0, 1.0)
@@ -111,6 +149,7 @@ func _run_solvability_oracle() -> void:
 		var rough: int = 0
 		var destroyed: int = 0
 		var aborted: int = 0
+		var verified_checks: int = 0
 
 		var score_sum: float = 0.0
 		var score_min: int = 1000
@@ -125,6 +164,16 @@ func _run_solvability_oracle() -> void:
 			if not start_res["ok"]:
 				_failures.append("Oracle failed to start %s seed %d" % [level_id, s])
 				continue
+
+			var inv: Dictionary = LevelDefinitions.validate_level_invariants(runner.level)
+			if not inv["ok"]:
+				_failures.append("Level invariant failure on %s seed %d: %s" % [level_id, s, str(inv["errors"])])
+				continue
+
+			runner.mode = "autopilot"
+			runner.script_source = ORACLE_AUTOPILOT_SCRIPT
+			runner.recorder.mode = "autopilot"
+			runner.recorder.script_source = ORACLE_AUTOPILOT_SCRIPT
 			runner.vm.load_bytecode(bytecode)
 
 			for _t in range(LevelDefinitions.MAX_TICKS + 1):
@@ -136,6 +185,10 @@ func _run_solvability_oracle() -> void:
 			var st: String = str(summary["status"])
 			var sc: int = int(summary["score"])
 			var fl: float = float(summary["fuel"])
+
+			if level_id == "takeoff_obstacle" and st == Scoring.STATUS_LANDED:
+				if str(summary["liftoff_state"]) != Scoring.LIFTOFF_CLEARED:
+					_failures.append("Level 3 seed %d reported LANDED without CLEARED liftoff state!" % s)
 
 			match st:
 				Scoring.STATUS_LANDED:
@@ -155,6 +208,15 @@ func _run_solvability_oracle() -> void:
 				_:
 					aborted += 1
 
+			# Deterministically verify score on sampled seeds per level.
+			if s == 1 or s == 50 or s == 100:
+				var rec: Dictionary = runner.build_verification_record()
+				var ver: Dictionary = ScoreVerifier.verify_run(rec)
+				if ver["verdict"] != ScoreVerifier.RESULT_VERIFIED:
+					_failures.append("Score verification MISMATCH on %s seed %d: %s" % [level_id, s, str(ver["reasons"])])
+				else:
+					verified_checks += 1
+
 		var survival_rate: float = float(landed) / float(ORACLE_SEEDS_PER_LEVEL)
 		var avg_score: float = (score_sum / float(landed)) if landed > 0 else 0.0
 		var avg_fuel: float = (fuel_sum / float(landed)) if landed > 0 else 0.0
@@ -164,7 +226,7 @@ func _run_solvability_oracle() -> void:
 		var elapsed_lvl: int = Time.get_ticks_msec() - t_lvl
 
 		print(
-			"[TIER2][ORACLE] %s: survival=%d/%d (%.1f%%; clean=%d, rough=%d, destroyed=%d, aborted=%d) | score avg=%.1f min=%d max=%d | fuel avg=%.1f%% min=%.1f%% max=%.1f%% (%d ms)" % [
+			"[TIER2][ORACLE] %s: survival=%d/%d (%.1f%%; clean=%d, rough=%d, destroyed=%d, aborted=%d) | score avg=%.1f min=%d max=%d | fuel avg=%.1f%% min=%.1f%% max=%.1f%% | verified=%d/3 (%d ms)" % [
 				level_id,
 				landed,
 				ORACLE_SEEDS_PER_LEVEL,
@@ -179,6 +241,7 @@ func _run_solvability_oracle() -> void:
 				avg_fuel,
 				fuel_min,
 				fuel_max,
+				verified_checks,
 				elapsed_lvl,
 			]
 		)
@@ -215,14 +278,13 @@ func _run_grammar_and_mutation_fuzzer() -> void:
 		"1.2.3", "\"lbl\"", "\"unterminated", "#", "\n", "@", "$", "OS",
 	]
 
-	var base_lines: PackedStringArray = ORACLE_AUTOPILOT_SCRIPT.strip_edges().split("\n")
+	var base_lines: PackedStringArray = (ORACLE_AUTOPILOT_SCRIPT + "\n" + StarterTemplate.LEVEL_3_STARTER).strip_edges().split("\n")
 
 	for case_idx in range(FUZZ_CASE_COUNT):
 		var case_start: int = Time.get_ticks_msec()
 		var src: String = _generate_fuzz_input(case_idx, rng, token_pool, base_lines)
 		var res: Dictionary = Compiler.compile(src)
 
-		# Validate compiler contract
 		if not res.has("ok") or not res.has("errors") or not res.has("bytecode"):
 			_failures.append("Fuzz case %d: compiler returned malformed envelope" % case_idx)
 			continue
@@ -252,8 +314,8 @@ func _run_grammar_and_mutation_fuzzer() -> void:
 					"dx_to_pad": rng.randf_range(-300.0, 300.0),
 					"dy_to_pad": rng.randf_range(-400.0, 0.0),
 					"gravity": -3.72,
-					"wind_x": rng.randf_range(-950.0, 950.0),
-					"wind_y": rng.randf_range(-200.0, 200.0),
+					"wind_x": rng.randf_range(-1050.0, 1050.0),
+					"wind_y": rng.randf_range(-160.0, 160.0),
 					"mass": 1000.0,
 					"max_thrust_up": 18000.0,
 					"max_thrust_lat": 4500.0,
@@ -305,20 +367,17 @@ func _generate_fuzz_input(
 	var kind: int = case_idx % 6
 	match kind:
 		0:
-			# Random token soup
 			var count: int = rng.randi_range(1, 80)
 			var parts: PackedStringArray = PackedStringArray()
 			for _i in range(count):
 				parts.append(token_pool[rng.randi_range(0, token_pool.size() - 1)])
 			return " ".join(parts)
 		1:
-			# Deeply nested blocks or parentheses (straddling MAX_AST_DEPTH = 32)
 			var depth: int = rng.randi_range(8, 48)
 			if rng.randi_range(0, 1) == 0:
 				return "fn on_tick() { " + "if true { ".repeat(depth) + "let x = 1.0 " + "}".repeat(depth) + " }"
 			return "fn on_tick() { let x = " + "(".repeat(depth) + "1.0" + ")".repeat(depth) + " }"
 		2:
-			# Edge-case floats & arithmetic chains
 			var nums: PackedStringArray = ["0.0", "-0.0", "1e-308", "1e308", "1e200", "-1.0", "1e-12", "1e12", "vy", "altitude"]
 			var ops: PackedStringArray = ["+", "-", "*", "/", "%"]
 			var expr: String = nums[rng.randi_range(0, nums.size() - 1)]
@@ -327,7 +386,6 @@ func _generate_fuzz_input(
 				expr += " " + ops[rng.randi_range(0, ops.size() - 1)] + " " + nums[rng.randi_range(0, nums.size() - 1)]
 			return "let acc = 1.0\nfn on_tick() {\n\tacc = %s\n\tlet r = sqrt(acc)\n\tset_thrust(r, acc, -acc, 0.0, 0.0)\n}" % expr
 		3:
-			# Runaway loops or deep/mutual recursion
 			var sub: int = rng.randi_range(0, 2)
 			if sub == 0:
 				var limit: float = rng.randf_range(5.0, 5000.0)
@@ -337,7 +395,6 @@ func _generate_fuzz_input(
 			var rec_n: int = rng.randi_range(2, 30)
 			return "fn a(n) { if n <= 0.0 { return 1.0 } return b(n - 1.0) }\nfn b(n) { return a(n - 1.0) }\nfn on_tick() { let v = a(%d.0)\n\tset_thrust(v, 0.0, 0.0, 0.0, 0.0) }" % rec_n
 		4:
-			# Mutated valid control script
 			var lines: Array[String] = []
 			for l in base_lines:
 				lines.append(l)
@@ -357,7 +414,6 @@ func _generate_fuzz_input(
 					lines.append(lines[idx])
 			return "\n".join(lines)
 		_:
-			# Boundary compile-guard stressors (globals count, oversized source, debug spam)
 			var mode: int = rng.randi_range(0, 2)
 			if mode == 0:
 				var g_count: int = rng.randi_range(55, 72)

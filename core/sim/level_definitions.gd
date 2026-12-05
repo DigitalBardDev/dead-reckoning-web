@@ -367,8 +367,8 @@ static func _build_level_3(run_seed: int, rng: RandomNumberGenerator) -> Diction
 	var target_pass_y: float = 0.0
 
 	if obs_kind == "gate":
-		var gap_bottom_y: float = snappedf(maxf(launch_pad_y, pad_y) + rng.randf_range(120.0, 175.0), 1.0)
-		var gap_height: float = snappedf(rng.randf_range(160.0, 195.0), 1.0)
+		var gap_bottom_y: float = snappedf(maxf(launch_pad_y, pad_y) + rng.randf_range(105.0, 150.0), 1.0)
+		var gap_height: float = snappedf(rng.randf_range(185.0, 215.0), 1.0)
 		var gap_top_y: float = gap_bottom_y + gap_height
 		var upper_top_y: float = minf(CORRIDOR_MAX_Y - 30.0, gap_top_y + 180.0)
 
@@ -392,7 +392,7 @@ static func _build_level_3(run_seed: int, rng: RandomNumberGenerator) -> Diction
 		corridor_max_y = gap_top_y
 		target_pass_y = gap_bottom_y + gap_height * 0.5
 	else:
-		var spire_top_y: float = snappedf(maxf(launch_pad_y, pad_y) + rng.randf_range(185.0, 250.0), 1.0)
+		var spire_top_y: float = snappedf(maxf(launch_pad_y, pad_y) + rng.randf_range(165.0, 210.0), 1.0)
 		var spire_h: float = spire_top_y - mid_ground_y
 		obstacles.append({
 			"id": "spire_tower",
@@ -403,7 +403,7 @@ static func _build_level_3(run_seed: int, rng: RandomNumberGenerator) -> Diction
 		})
 		corridor_min_y = spire_top_y
 		corridor_max_y = CORRIDOR_MAX_Y - 40.0
-		target_pass_y = spire_top_y + 95.0
+		target_pass_y = spire_top_y + 70.0
 
 	var terrain_left := PackedVector2Array([
 		Vector2(-840.0, 320.0),

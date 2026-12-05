@@ -41,6 +41,7 @@ var _reset_btn: Button
 var _left_pane: PanelContainer
 var _level_select: OptionButton
 var _seed_spin: SpinBox
+var _default_seed_btn: Button
 var _randomize_seed_btn: Button
 var _mode_select: OptionButton
 var _code_edit: CodeEdit
@@ -52,6 +53,7 @@ var _manual_hint_label: Label
 var _summary_modal: PanelContainer
 var _summary_status_label: Label
 var _summary_score_label: Label
+var _summary_verify_label: Label
 var _summary_breakdown_label: Label
 var _summary_next_btn: Button
 
@@ -208,11 +210,15 @@ func _build_ui() -> void:
 	_seed_spin.max_value = 999999
 	_seed_spin.step = 1
 	_seed_spin.value = _current_seed
-	_seed_spin.custom_minimum_size = Vector2(96.0, 0.0)
+	_seed_spin.custom_minimum_size = Vector2(88.0, 0.0)
 	seed_mode_row.add_child(_seed_spin)
 
+	_default_seed_btn = Button.new()
+	_default_seed_btn.text = "Default"
+	seed_mode_row.add_child(_default_seed_btn)
+
 	_randomize_seed_btn = Button.new()
-	_randomize_seed_btn.text = "Randomize"
+	_randomize_seed_btn.text = "Random"
 	seed_mode_row.add_child(_randomize_seed_btn)
 
 	var mode_lbl := Label.new()
@@ -341,10 +347,10 @@ func _build_summary_modal(parent_node: Control) -> void:
 	_summary_modal.anchor_top = 0.5
 	_summary_modal.anchor_right = 0.5
 	_summary_modal.anchor_bottom = 0.5
-	_summary_modal.offset_left = -210.0
-	_summary_modal.offset_top = -155.0
-	_summary_modal.offset_right = 210.0
-	_summary_modal.offset_bottom = 155.0
+	_summary_modal.offset_left = -225.0
+	_summary_modal.offset_top = -185.0
+	_summary_modal.offset_right = 225.0
+	_summary_modal.offset_bottom = 185.0
 	parent_node.add_child(_summary_modal)
 
 	var vbox := VBoxContainer.new()
@@ -361,6 +367,11 @@ func _build_summary_modal(parent_node: Control) -> void:
 	_summary_score_label.text = "Score: 0 / 1000"
 	vbox.add_child(_summary_score_label)
 
+	_summary_verify_label = Label.new()
+	_summary_verify_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_summary_verify_label.text = "Verification: PENDING"
+	vbox.add_child(_summary_verify_label)
+
 	_summary_breakdown_label = Label.new()
 	_summary_breakdown_label.text = ""
 	vbox.add_child(_summary_breakdown_label)
@@ -369,6 +380,11 @@ func _build_summary_modal(parent_node: Control) -> void:
 	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
 	btn_row.add_theme_constant_override("separation", 8)
 	vbox.add_child(btn_row)
+
+	var verify_btn := Button.new()
+	verify_btn.text = "Verify Score"
+	verify_btn.pressed.connect(_on_verify_score_pressed)
+	btn_row.add_child(verify_btn)
 
 	var retry_btn := Button.new()
 	retry_btn.text = "Retry Seed"
@@ -397,6 +413,7 @@ func _wire_signals() -> void:
 
 	_level_select.item_selected.connect(_on_level_selected)
 	_seed_spin.value_changed.connect(_on_seed_changed)
+	_default_seed_btn.pressed.connect(_on_default_seed_pressed)
 	_randomize_seed_btn.pressed.connect(_on_randomize_seed_pressed)
 	_mode_select.item_selected.connect(_on_mode_selected)
 
@@ -409,8 +426,15 @@ func _configure_web_bridge() -> void:
 	_web_bridge.configure_qa_handlers(
 		Callable(self, "_qa_load_script"),
 		Callable(self, "_qa_start_run"),
-		Callable(self, "_qa_get_result")
+		Callable(self, "_qa_get_result"),
+		Callable(self, "_qa_verify_score")
 	)
+
+
+func _qa_verify_score() -> Dictionary:
+	var verdict: Dictionary = _sim_controller.verify_last_run()
+	_update_verification_badge(verdict)
+	return verdict
 
 
 func _qa_load_script(src: String) -> Dictionary:
@@ -428,13 +452,14 @@ func _qa_load_script(src: String) -> Dictionary:
 
 
 func _qa_start_run(level_id: String, seed_val: int, mode: String) -> Dictionary:
-	var idx: int = _level_ids.find(level_id)
+	var canonical: String = LevelDefinitions.resolve_level_id(level_id)
+	var idx: int = _level_ids.find(canonical)
 	if idx < 0:
 		return {"ok": false, "error": "Unknown level_id '%s'." % level_id}
-	_current_level_id = level_id
+	_current_level_id = canonical
 	_level_select.select(idx)
-	_current_seed = seed_val
-	_seed_spin.value = seed_val
+	_current_seed = LevelDefinitions.get_default_seed(canonical) if seed_val < 0 else seed_val
+	_seed_spin.set_value_no_signal(_current_seed)
 	_current_mode = mode if (mode == SimControllerScript.MODE_MANUAL or mode == SimControllerScript.MODE_AUTOPILOT) else SimControllerScript.MODE_AUTOPILOT
 	_mode_select.select(0 if _current_mode == SimControllerScript.MODE_MANUAL else 1)
 	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
@@ -467,6 +492,12 @@ func _on_seed_changed(val: float) -> void:
 		_preview_current_selection()
 
 
+func _on_default_seed_pressed() -> void:
+	_current_seed = LevelDefinitions.get_default_seed(_current_level_id)
+	_seed_spin.set_value_no_signal(_current_seed)
+	_preview_current_selection()
+
+
 func _on_randomize_seed_pressed() -> void:
 	_current_seed = _seed_rng.randi_range(1, 999999)
 	_seed_spin.value = _current_seed
@@ -479,9 +510,9 @@ func _on_mode_selected(index: int) -> void:
 
 
 func _on_load_template_pressed() -> void:
-	_code_edit.text = StarterTemplate.LEVEL_1_STARTER
+	_code_edit.text = StarterTemplate.get_template_for_level(_current_level_id)
 	_clear_error_highlights()
-	_push_console("[INFO] Loaded Level 1 starter PD autopilot template.")
+	_push_console("[INFO] Loaded starter autopilot template for '%s'." % _current_level_id)
 
 
 func _on_copy_pressed() -> void:
@@ -585,9 +616,16 @@ func _snap_camera() -> void:
 
 func _on_telemetry_updated(tel: Dictionary) -> void:
 	var mode_tag: String = _sim_controller.get_mode().to_upper()
+	var cfg: Dictionary = _sim_controller.get_level_config()
+	var extra_line: String = ""
+	if bool(cfg.get("starts_on_launch_pad", false)):
+		extra_line = "\nLIFTOFF: %s  |  WIND ZONE: %s" % [
+			_sim_controller.get_liftoff_state(),
+			str(cfg.get("wind_zone", "")).to_upper(),
+		]
 	_hud_label.text = (
 		"ALT: %6.1f  |  VX: %6.2f  |  VY: %6.2f  |  ANG: %6.1f°\n"
-		+ "FUEL: %5.1f%%  |  HULL: %5.1f%%  |  WIND_X: %6.1f N  |  TICK: %d  |  %s"
+		+ "FUEL: %5.1f%%  |  HULL: %5.1f%%  |  WIND_X: %6.1f N  |  TICK: %d  |  %s%s"
 	) % [
 		float(tel["altitude"]),
 		float(tel["vx"]),
@@ -598,6 +636,7 @@ func _on_telemetry_updated(tel: Dictionary) -> void:
 		float(tel["wind_x"]),
 		int(tel["tick"]),
 		mode_tag,
+		extra_line,
 	]
 
 	var lander: RigidBody2D = _sim_controller.get_lander()
@@ -644,10 +683,15 @@ func _on_run_finished(summary: Dictionary) -> void:
 		_:
 			_summary_status_label.modulate = Color(0.98, 0.35, 0.35, 1.0)
 
+	var ver: Dictionary = summary.get("verification", {})
+	_update_verification_badge(ver)
+
+	var hash_short: String = str(summary.get("run_hash", "")).substr(0, 12)
 	_summary_score_label.text = "Score: %d / 1000" % final_score
 	_summary_breakdown_label.text = (
 		"Level: %s\n"
 		+ "Seed: %d  |  Mode: %s  |  Ticks: %d\n"
+		+ "Run Hash: %s...\n"
 		+ "----------------------------------------\n"
 		+ "Precision Bonus:   +%6.1f / 400\n"
 		+ "Fuel Efficiency:   +%6.1f / 350\n"
@@ -659,6 +703,7 @@ func _on_run_finished(summary: Dictionary) -> void:
 		int(summary.get("seed", _current_seed)),
 		str(summary.get("mode", _current_mode)),
 		int(summary.get("tick", 0)),
+		hash_short,
 		float(bd.get("precision_pts", 0.0)),
 		float(bd.get("fuel_pts", 0.0)),
 		float(bd.get("time_pts", 0.0)),
@@ -670,12 +715,34 @@ func _on_run_finished(summary: Dictionary) -> void:
 	var idx: int = _level_ids.find(_current_level_id)
 	_summary_next_btn.visible = (idx >= 0 and idx + 1 < _level_ids.size())
 	_summary_modal.visible = true
-	_push_console("[FINISH] %s — Score %d (seed=%d, ticks=%d)" % [
+	_push_console("[FINISH] %s — Score %d | %s (seed=%d, ticks=%d)" % [
 		disp,
 		final_score,
+		str(ver.get("verdict", "UNVERIFIED")),
 		int(summary.get("seed", _current_seed)),
 		int(summary.get("tick", 0)),
 	])
+
+
+func _on_verify_score_pressed() -> void:
+	var verdict: Dictionary = _sim_controller.verify_last_run()
+	_update_verification_badge(verdict)
+	_push_console("[VERIFY] %s" % str(verdict.get("verdict", "MISMATCH")))
+
+
+func _update_verification_badge(verdict: Dictionary) -> void:
+	if _summary_verify_label == null:
+		return
+	var label: String = str(verdict.get("verdict", "PENDING"))
+	if label == "VERIFIED":
+		_summary_verify_label.text = "Score Verification: VERIFIED"
+		_summary_verify_label.modulate = Color(0.35, 0.95, 0.55, 1.0)
+	elif label == "MISMATCH":
+		_summary_verify_label.text = "Score Verification: MISMATCH"
+		_summary_verify_label.modulate = Color(0.98, 0.35, 0.35, 1.0)
+	else:
+		_summary_verify_label.text = "Score Verification: PENDING"
+		_summary_verify_label.modulate = Color(0.80, 0.85, 0.92, 1.0)
 
 
 func _highlight_error_line(one_based_line: int) -> void:

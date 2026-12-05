@@ -85,6 +85,26 @@ func reset_for_spawn(godot_pos: Vector2, godot_vel: Vector2, godot_rot: float) -
 func set_step_forces(force_godot: Vector2, torque_godot: float, effective_cmd: Dictionary) -> void:
 	_step_force = force_godot
 	_step_torque = torque_godot
+	update_plumes(effective_cmd)
+
+
+func sync_visual_state(
+	godot_pos: Vector2,
+	godot_rot: float,
+	godot_vel: Vector2,
+	godot_ang_vel: float,
+	effective_cmd: Dictionary
+) -> void:
+	freeze = true
+	freeze_mode = RigidBody2D.FREEZE_MODE_KINEMATIC
+	global_position = godot_pos
+	rotation = godot_rot
+	linear_velocity = godot_vel
+	angular_velocity = godot_ang_vel
+	update_plumes(effective_cmd)
+
+
+func update_plumes(effective_cmd: Dictionary) -> void:
 	_update_plume(_plume_up, float(effective_cmd.get("up", 0.0)), true)
 	_update_plume(_plume_left, float(effective_cmd.get("left", 0.0)), false)
 	_update_plume(_plume_right, float(effective_cmd.get("right", 0.0)), false)

@@ -14,11 +14,14 @@ interface HeadlessBaseline {
   script: string;
   status: string;
   display_status: string;
+  liftoff_state: string;
   tick: number;
   score: number;
   fuel: number;
   hull_damage: number;
   hash: string;
+  run_hash: string;
+  verification_verdict: string;
 }
 
 function loadHeadlessBaseline(): HeadlessBaseline {
@@ -34,8 +37,8 @@ function loadHeadlessBaseline(): HeadlessBaseline {
   return JSON.parse(fs.readFileSync(baselinePath, "utf-8")) as HeadlessBaseline;
 }
 
-test.describe("Dead Reckoning Web E2E (COOP/COEP + Headless Parity)", () => {
-  test("boots isolated WASM cleanly and matches headless Level 1 landing score and ticks", async ({
+test.describe("Dead Reckoning Web E2E (COOP/COEP + Headless Parity + Score Verification)", () => {
+  test("boots isolated WASM cleanly, matches headless Level 1 score/ticks/hash, and verifies score", async ({
     page,
   }) => {
     // Arrange
@@ -52,6 +55,7 @@ test.describe("Dead Reckoning Web E2E (COOP/COEP + Headless Parity)", () => {
     const goodLoad = await game.loadScript(baseline.script);
     const startRes = await game.startRun(baseline.level_id, baseline.seed, baseline.mode);
     const result = await game.waitForRunFinished();
+    const verification = await game.verifyScore();
 
     // Assert
     expect(isolated, "Chromium must run with crossOriginIsolated === true (COOP/COEP)").toBe(true);
@@ -69,5 +73,10 @@ test.describe("Dead Reckoning Web E2E (COOP/COEP + Headless Parity)", () => {
     expect(result.fault_count).toBe(0);
     expect(result.score).toBe(baseline.score);
     expect(result.tick).toBe(baseline.tick);
+    expect(result.run_hash).toBe(baseline.run_hash);
+
+    expect(result.verification?.verdict).toBe("VERIFIED");
+    expect(verification.verdict).toBe("VERIFIED");
+    expect(verification.verified).toBe(true);
   });
 });

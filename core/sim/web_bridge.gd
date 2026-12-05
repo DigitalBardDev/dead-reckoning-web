@@ -7,6 +7,7 @@ var _ready: bool = false
 var _on_load_script: Callable = Callable()
 var _on_start_run: Callable = Callable()
 var _on_get_result: Callable = Callable()
+var _on_verify_score: Callable = Callable()
 var _pending_paste_cb: Callable = Callable()
 
 # Retain JavaScriptObject callbacks so Godot's GC does not collect them while JS holds references.
@@ -14,17 +15,20 @@ var _js_cb_is_ready: Variant = null
 var _js_cb_load_script: Variant = null
 var _js_cb_start_run: Variant = null
 var _js_cb_get_result: Variant = null
+var _js_cb_verify_score: Variant = null
 var _js_cb_paste_result: Variant = null
 
 
 func configure_qa_handlers(
 	on_load_script: Callable,
 	on_start_run: Callable,
-	on_get_result: Callable
+	on_get_result: Callable,
+	on_verify_score: Callable = Callable()
 ) -> void:
 	_on_load_script = on_load_script
 	_on_start_run = on_start_run
 	_on_get_result = on_get_result
+	_on_verify_score = on_verify_score
 
 
 func set_ready(ready_flag: bool) -> void:
@@ -56,6 +60,12 @@ func qa_get_result_json() -> String:
 	if data is String:
 		return data
 	return JSON.stringify(data)
+
+
+func qa_verify_score() -> Dictionary:
+	if not _on_verify_score.is_valid():
+		return {"verdict": "MISMATCH", "verified": false, "reasons": ["QA verify_score handler not configured."]}
+	return _on_verify_score.call()
 
 
 func copy_text(text: String) -> bool:
@@ -94,6 +104,7 @@ func _install_js_qa_object() -> void:
 	_js_cb_load_script = JavaScriptBridge.create_callback(_js_on_load_script)
 	_js_cb_start_run = JavaScriptBridge.create_callback(_js_on_start_run)
 	_js_cb_get_result = JavaScriptBridge.create_callback(_js_on_get_result)
+	_js_cb_verify_score = JavaScriptBridge.create_callback(_js_on_verify_score)
 
 	var win: Variant = JavaScriptBridge.get_interface("window")
 	if win == null:
@@ -102,6 +113,7 @@ func _install_js_qa_object() -> void:
 	win.__dr_cb_load_script = _js_cb_load_script
 	win.__dr_cb_start_run = _js_cb_start_run
 	win.__dr_cb_get_result = _js_cb_get_result
+	win.__dr_cb_verify_score = _js_cb_verify_score
 
 	JavaScriptBridge.eval("""
 		(function() {
@@ -119,6 +131,10 @@ func _install_js_qa_object() -> void:
 				},
 				get_result: function() {
 					return String(window.__dr_cb_get_result());
+				},
+				verify_score: function() {
+					var raw = window.__dr_cb_verify_score();
+					try { return JSON.parse(raw); } catch (_) { return { verdict: "MISMATCH", verified: false, raw: raw }; }
 				}
 			};
 		})();
@@ -143,6 +159,10 @@ func _js_on_start_run(args: Array) -> String:
 
 func _js_on_get_result(_args: Array) -> String:
 	return qa_get_result_json()
+
+
+func _js_on_verify_score(_args: Array) -> String:
+	return JSON.stringify(qa_verify_score())
 
 
 func _web_copy_with_fallback(text: String) -> void:

@@ -11,6 +11,12 @@ export interface QaStartResult {
   errors?: Array<{ line: number; message: string }>;
 }
 
+export interface QaVerificationResult {
+  verdict: "VERIFIED" | "MISMATCH";
+  verified: boolean;
+  reasons: string[];
+}
+
 export interface QaRunResult {
   ready: boolean;
   level_id: string;
@@ -18,12 +24,17 @@ export interface QaRunResult {
   mode: string;
   status: string;
   display_status: string;
+  liftoff_state: string;
+  wind_zone: string;
   tick: number;
   score: number;
   fuel: number;
+  fuel_remaining: number;
   hull_damage: number;
   hash: string;
+  run_hash: string;
   fault_count: number;
+  verification?: QaVerificationResult;
   score_breakdown: {
     precision_pts: number;
     fuel_pts: number;
@@ -104,6 +115,15 @@ export class GamePage {
     return JSON.parse(rawJson) as QaRunResult;
   }
 
+  async verifyScore(): Promise<QaVerificationResult> {
+    return this.page.evaluate(() => {
+      const qa = (window as unknown as Record<string, unknown>).__dead_reckoning_qa as {
+        verify_score: () => QaVerificationResult;
+      };
+      return qa.verify_score();
+    });
+  }
+
   async waitForRunFinished(timeoutMs = 90_000): Promise<QaRunResult> {
     await this.page.waitForFunction(
       () => {
@@ -114,7 +134,7 @@ export class GamePage {
           return false;
         }
         try {
-          const parsed = JSON.parse(qa.get_result()) as { status?: string; tick?: number };
+          const parsed = JSON.parse(qa.get_result()) as { status?: string };
           return (
             parsed.status === "LANDED" ||
             parsed.status === "DESTROYED" ||

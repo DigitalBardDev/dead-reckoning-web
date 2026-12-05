@@ -1,0 +1,53 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://scenes/lander/lander.gd" id="1_lander"]
+
+[sub_resource type="RectangleShape2D" id="RectangleShape2D_hull"]
+size = Vector2(32, 36)
+
+[node name="Lander" type="RigidBody2D"]
+mass = 1000.0
+inertia = 1000.0
+gravity_scale = 0.0
+can_sleep = false
+continuous_cd = 2
+contact_monitor = true
+max_contacts_reported = 8
+linear_damp_mode = 1
+angular_damp_mode = 1
+script = ExtResource("1_lander")
+
+[node name="CollisionShape2D" type="CollisionShape2D" parent="."]
+shape = SubResource("RectangleShape2D_hull")
+
+[node name="Visuals" type="Node2D" parent="."]
+
+[node name="Hull" type="Polygon2D" parent="Visuals"]
+color = Color(0.85, 0.89, 0.94, 1)
+polygon = PackedVector2Array(-10, -18, 10, -18, 14, -4, 12, 8, -12, 8, -14, -4)
+
+[node name="LegLeft" type="Polygon2D" parent="Visuals"]
+color = Color(0.62, 0.67, 0.74, 1)
+polygon = PackedVector2Array(-10, 6, -6, 6, -13, 18, -16, 18)
+
+[node name="LegRight" type="Polygon2D" parent="Visuals"]
+color = Color(0.62, 0.67, 0.74, 1)
+polygon = PackedVector2Array(6, 6, 10, 6, 16, 18, 13, 18)
+
+[node name="PlumeUp" type="Polygon2D" parent="Visuals"]
+visible = false
+position = Vector2(0, 10)
+color = Color(1, 0.62, 0.16, 0.9)
+polygon = PackedVector2Array(-6, 0, 6, 0, 0, 24)
+
+[node name="SensorRig" type="Node2D" parent="."]
+
+[node name="RayAltitude" type="RayCast2D" parent="SensorRig"]
+position = Vector2(0, 18)
+target_position = Vector2(0, 2000)
+
+[node name="RayClearanceLeft" type="RayCast2D" parent="SensorRig"]
+target_position = Vector2(-1147.1529, 1638.3041)
+
+[node name="RayClearanceRight" type="RayCast2D" parent="SensorRig"]
+target_position = Vector2(1147.1529, 1638.3041)

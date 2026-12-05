@@ -1,0 +1,427 @@
+extends RefCounted
+
+const ThrusterCommand = preload("res://core/sim/thruster_command.gd")
+const WindModel = preload("res://core/sim/wind_model.gd")
+const LevelDefinitions = preload("res://core/sim/level_definitions.gd")
+const Scoring = preload("res://core/sim/scoring.gd")
+const DslVm = preload("res://core/vm/vm.gd")
+
+const MASS: float = 1000.0
+const INERTIA: float = 1000.0
+const MAX_THRUST_UP: float = 18000.0
+const MAX_THRUST_LAT: float = 4500.0
+const MAX_ANG_ACCEL: float = 90.0
+const INITIAL_FUEL: float = 100.0
+
+const LANDER_HALF_WIDTH: float = 16.0
+const LANDER_HALF_HEIGHT: float = 18.0
+const FIXED_HZ: int = 60
+const FIXED_DT: float = 1.0 / 60.0
+const RAYCAST_MAX_RANGE: float = 2000.0
+const CLEARANCE_ANGLE_DEG: float = 35.0
+
+
+static func godot_to_aero_pos(godot_pos: Vector2) -> Vector2:
+	return Vector2(godot_pos.x, -godot_pos.y)
+
+
+static func aero_to_godot_pos(aero_pos: Vector2) -> Vector2:
+	return Vector2(aero_pos.x, -aero_pos.y)
+
+
+static func godot_to_aero_vel(godot_vel: Vector2) -> Vector2:
+	return Vector2(godot_vel.x, -godot_vel.y)
+
+
+static func aero_to_godot_force(aero_force: Vector2) -> Vector2:
+	return Vector2(aero_force.x, -aero_force.y)
+
+
+static func wrap_angle_deg(deg: float) -> float:
+	var wrapped: float = fposmod(deg + 180.0, 360.0) - 180.0
+	if is_equal_approx(wrapped, -180.0) and deg > 0.0:
+		return 180.0
+	return wrapped
+
+
+static func godot_rot_to_aero_angle_deg(rot_rad: float) -> float:
+	return wrap_angle_deg(rad_to_deg(rot_rad))
+
+
+static func compute_godot_forces_and_torque(
+	effective_cmd: Dictionary,
+	godot_rot: float,
+	gravity_mag: float,
+	wind_aero: Vector2
+) -> Dictionary:
+	var local_up: Vector2 = Vector2(0.0, -1.0).rotated(godot_rot)
+	var local_right: Vector2 = Vector2(1.0, 0.0).rotated(godot_rot)
+
+	var thrust_up_force: Vector2 = local_up * (float(effective_cmd["up"]) * MAX_THRUST_UP)
+	var thrust_lat_force: Vector2 = local_right * (
+		(float(effective_cmd["right"]) - float(effective_cmd["left"])) * MAX_THRUST_LAT
+	)
+	var gravity_force: Vector2 = Vector2(0.0, MASS * gravity_mag)
+	var wind_force: Vector2 = aero_to_godot_force(wind_aero)
+
+	var total_force: Vector2 = thrust_up_force + thrust_lat_force + gravity_force + wind_force
+	var torque: float = (
+		(float(effective_cmd["cw"]) - float(effective_cmd["ccw"]))
+		* INERTIA
+		* deg_to_rad(MAX_ANG_ACCEL)
+	)
+	return {
+		"force": total_force,
+		"torque": torque,
+	}
+
+
+static func build_telemetry(
+	godot_pos: Vector2,
+	godot_vel: Vector2,
+	godot_rot: float,
+	godot_ang_vel: float,
+	fuel: float,
+	hull_damage: float,
+	wind_aero: Vector2,
+	altitude: float,
+	clearance_left: float,
+	clearance_right: float,
+	level: Dictionary,
+	tick: int
+) -> Dictionary:
+	var aero_pos: Vector2 = godot_to_aero_pos(godot_pos)
+	var aero_vel: Vector2 = godot_to_aero_vel(godot_vel)
+	var angle_deg: float = godot_rot_to_aero_angle_deg(godot_rot)
+	var angular_vel_deg: float = rad_to_deg(godot_ang_vel)
+
+	var pad_x: float = float(level["pad_x"])
+	var pad_y: float = float(level["pad_y"])
+
+	return {
+		"pos_x": aero_pos.x,
+		"pos_y": aero_pos.y,
+		"vx": aero_vel.x,
+		"vy": aero_vel.y,
+		"angle": angle_deg,
+		"angular_vel": angular_vel_deg,
+		"fuel": fuel,
+		"hull_damage": hull_damage,
+		"pad_x": pad_x,
+		"pad_y": pad_y,
+		"pad_width": float(level["pad_width"]),
+		"dx_to_pad": pad_x - aero_pos.x,
+		"dy_to_pad": pad_y - aero_pos.y,
+		"gravity": -float(level["gravity"]),
+		"wind_x": wind_aero.x,
+		"wind_y": wind_aero.y,
+		"altitude": clampf(altitude, 0.0, RAYCAST_MAX_RANGE),
+		"clearance_left": clampf(clearance_left, 0.0, RAYCAST_MAX_RANGE),
+		"clearance_right": clampf(clearance_right, 0.0, RAYCAST_MAX_RANGE),
+		"mass": MASS,
+		"max_thrust_up": MAX_THRUST_UP,
+		"max_thrust_lat": MAX_THRUST_LAT,
+		"max_ang_accel": MAX_ANG_ACCEL,
+		"safe_vx": float(level["safe_vx"]),
+		"safe_vy": float(level["safe_vy"]),
+		"safe_angle": float(level["safe_angle"]),
+		"dt": FIXED_DT,
+		"tick": float(tick),
+	}
+
+
+static func compute_run_hash(summary: Dictionary) -> String:
+	var payload: String = "|".join([
+		str(summary.get("level_id", "")),
+		str(summary.get("seed", 0)),
+		str(summary.get("status", "")),
+		str(summary.get("tick", 0)),
+		str(summary.get("score", 0)),
+		"%.6f" % float(summary.get("pos_x", 0.0)),
+		"%.6f" % float(summary.get("pos_y", 0.0)),
+		"%.6f" % float(summary.get("vx", 0.0)),
+		"%.6f" % float(summary.get("vy", 0.0)),
+		"%.6f" % float(summary.get("angle", 0.0)),
+		"%.6f" % float(summary.get("angular_vel", 0.0)),
+		"%.6f" % float(summary.get("fuel", 0.0)),
+		"%.6f" % float(summary.get("hull_damage", 0.0)),
+		str(summary.get("command_count", 0)),
+	])
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_SHA256)
+	ctx.update(payload.to_utf8_buffer())
+	return ctx.finish().hex_encode()
+
+
+static func sample_terrain_height_at(x: float, level: Dictionary) -> float:
+	var pad_x: float = float(level["pad_x"])
+	var pad_y: float = float(level["pad_y"])
+	var half_pad: float = float(level["pad_width"]) * 0.5
+	if x >= pad_x - half_pad and x <= pad_x + half_pad:
+		return pad_y
+
+	var poly: PackedVector2Array = level["terrain_left"] if x < pad_x else level["terrain_right"]
+	if poly.is_empty():
+		return pad_y
+	if x <= poly[0].x:
+		return poly[0].y
+	if x >= poly[poly.size() - 1].x:
+		return poly[poly.size() - 1].y
+	for i in range(poly.size() - 1):
+		var a: Vector2 = poly[i]
+		var b: Vector2 = poly[i + 1]
+		if x >= a.x and x <= b.x:
+			var span: float = b.x - a.x
+			if absf(span) < 1e-6:
+				return a.y
+			var t: float = (x - a.x) / span
+			return lerpf(a.y, b.y, t)
+	return pad_y
+
+
+static func raycast_terrain_aero(origin_aero: Vector2, dir_aero: Vector2, level: Dictionary) -> float:
+	var best_dist: float = RAYCAST_MAX_RANGE
+	var pad_x: float = float(level["pad_x"])
+	var pad_y: float = float(level["pad_y"])
+	var half_pad: float = float(level["pad_width"]) * 0.5
+
+	var pad_hit: float = _ray_segment_dist(
+		origin_aero,
+		dir_aero,
+		Vector2(pad_x - half_pad, pad_y),
+		Vector2(pad_x + half_pad, pad_y)
+	)
+	if pad_hit >= 0.0 and pad_hit < best_dist:
+		best_dist = pad_hit
+
+	for key in ["terrain_left", "terrain_right"]:
+		var poly: PackedVector2Array = level[key]
+		for i in range(poly.size() - 1):
+			var d: float = _ray_segment_dist(origin_aero, dir_aero, poly[i], poly[i + 1])
+			if d >= 0.0 and d < best_dist:
+				best_dist = d
+
+	return best_dist
+
+
+static func _ray_segment_dist(origin: Vector2, dir: Vector2, a: Vector2, b: Vector2) -> float:
+	var v1: Vector2 = origin - a
+	var v2: Vector2 = b - a
+	var v3: Vector2 = Vector2(-dir.y, dir.x)
+	var denom: float = v2.dot(v3)
+	if absf(denom) < 1e-9:
+		return -1.0
+	var t1: float = (v2.x * v1.y - v2.y * v1.x) / denom
+	var t2: float = v1.dot(v3) / denom
+	if t1 >= 0.0 and t2 >= 0.0 and t2 <= 1.0:
+		return t1
+	return -1.0
+
+
+# Deterministic headless simulator executing the exact core rules at 60 Hz.
+var level: Dictionary = {}
+var seed_value: int = 0
+var wind_model = WindModel.new()
+var recorder = ThrusterCommand.Recorder.new()
+var vm = DslVm.new()
+
+var godot_pos: Vector2 = Vector2.ZERO
+var godot_vel: Vector2 = Vector2.ZERO
+var godot_rot: float = 0.0
+var godot_ang_vel: float = 0.0
+var fuel: float = INITIAL_FUEL
+var hull_damage: float = 0.0
+var tick: int = 0
+var status: String = Scoring.STATUS_RUNNING
+var score: int = 0
+var last_off_pad_hit_tick: int = -1000
+var last_telemetry: Dictionary = {}
+
+
+func start(level_id: String, p_seed: int, script_source: String = "") -> Dictionary:
+	level = LevelDefinitions.get_level(level_id)
+	if level.is_empty():
+		return {"ok": false, "error": "Unknown level_id '%s'." % level_id}
+	seed_value = p_seed
+	wind_model.configure(str(level["wind_mode"]), seed_value)
+	recorder.start(level_id, seed_value, "autopilot" if not script_source.is_empty() else "manual", script_source)
+
+	godot_pos = aero_to_godot_pos(level["spawn_pos"])
+	var spawn_vel_aero: Vector2 = level["spawn_vel"]
+	godot_vel = Vector2(spawn_vel_aero.x, -spawn_vel_aero.y)
+	godot_rot = deg_to_rad(float(level["spawn_angle_deg"]))
+	godot_ang_vel = 0.0
+	fuel = INITIAL_FUEL
+	hull_damage = 0.0
+	tick = 0
+	status = Scoring.STATUS_RUNNING
+	score = 0
+	last_off_pad_hit_tick = -1000
+
+	if not script_source.is_empty():
+		var compile_res: Dictionary = vm.load_source(script_source)
+		if not compile_res["ok"]:
+			return {"ok": false, "errors": compile_res["errors"]}
+	else:
+		vm.reset()
+
+	return {"ok": true}
+
+
+func step_with_script() -> Dictionary:
+	if status != Scoring.STATUS_RUNNING:
+		return get_summary()
+	var tel: Dictionary = _sample_telemetry()
+	var vm_res: Dictionary = vm.execute_tick(tel, tick)
+	var cmd: Dictionary = vm_res["thrust"]
+	return step_with_command(cmd)
+
+
+func step_with_command(raw_cmd: Dictionary) -> Dictionary:
+	if status != Scoring.STATUS_RUNNING:
+		return get_summary()
+
+	var aero_pos_pre: Vector2 = godot_to_aero_pos(godot_pos)
+	var oob_check: Dictionary = Scoring.check_corridor_or_timeout(aero_pos_pre.x, aero_pos_pre.y, tick, level)
+	if oob_check["aborted"]:
+		status = oob_check["status"]
+		score = 0
+		return get_summary()
+
+	var tel: Dictionary = _sample_telemetry()
+	last_telemetry = tel
+	var cmd: Dictionary = ThrusterCommand.from_dict(raw_cmd)
+	recorder.record(tick, cmd)
+
+	var burn_res: Dictionary = ThrusterCommand.apply_fuel_burn(cmd, fuel, FIXED_DT)
+	fuel = float(burn_res["fuel_remaining"])
+	var effective_cmd: Dictionary = burn_res["effective"]
+
+	var wind_aero: Vector2 = Vector2(float(tel["wind_x"]), float(tel["wind_y"]))
+	var dyn: Dictionary = compute_godot_forces_and_torque(
+		effective_cmd,
+		godot_rot,
+		float(level["gravity"]),
+		wind_aero
+	)
+
+	var accel: Vector2 = dyn["force"] / MASS
+	var ang_accel: float = float(dyn["torque"]) / INERTIA
+
+	# Symplectic Euler fixed step matching Godot 2D rigid body integration.
+	godot_vel += accel * FIXED_DT
+	godot_pos += godot_vel * FIXED_DT
+	godot_ang_vel += ang_accel * FIXED_DT
+	godot_rot += godot_ang_vel * FIXED_DT
+
+	# Terrain / pad surface collision check at lander foot elevation.
+	var aero_pos: Vector2 = godot_to_aero_pos(godot_pos)
+	var aero_vel: Vector2 = godot_to_aero_vel(godot_vel)
+	var angle_deg: float = godot_rot_to_aero_angle_deg(godot_rot)
+	var surface_y: float = sample_terrain_height_at(aero_pos.x, level)
+	var foot_y: float = aero_pos.y - LANDER_HALF_HEIGHT
+
+	if foot_y <= surface_y:
+		var pad_x: float = float(level["pad_x"])
+		var half_pad: float = float(level["pad_width"]) * 0.5
+		var touches_pad: bool = absf(aero_pos.x - pad_x) <= (half_pad + LANDER_HALF_WIDTH)
+		var inside_footprint: bool = Scoring.is_inside_pad_footprint(
+			aero_pos.x,
+			pad_x,
+			float(level["pad_width"]),
+			LANDER_HALF_WIDTH
+		)
+
+		godot_pos.y = -(surface_y + LANDER_HALF_HEIGHT)
+		if touches_pad and inside_footprint:
+			var td: Dictionary = Scoring.evaluate_pad_touchdown(
+				aero_pos.x,
+				aero_vel.x,
+				aero_vel.y,
+				angle_deg,
+				fuel,
+				INITIAL_FUEL,
+				hull_damage,
+				tick,
+				level,
+				LANDER_HALF_WIDTH
+			)
+			hull_damage = float(td["hull_damage"])
+			status = str(td["status"])
+			score = int(td["score"])
+			godot_vel = Vector2.ZERO
+			godot_ang_vel = 0.0
+			return get_summary()
+		else:
+			var impact_speed: float = aero_vel.length()
+			var hit: Dictionary = Scoring.evaluate_off_pad_contact(
+				impact_speed,
+				hull_damage,
+				tick,
+				last_off_pad_hit_tick
+			)
+			hull_damage = float(hit["hull_damage"])
+			last_off_pad_hit_tick = int(hit["last_hit_tick"])
+			if hit["status"] == Scoring.STATUS_DESTROYED:
+				status = Scoring.STATUS_DESTROYED
+				score = 0
+				godot_vel = Vector2.ZERO
+				godot_ang_vel = 0.0
+				return get_summary()
+			# Elastic bounce damped slightly on off-pad impact
+			godot_vel.y = -absf(godot_vel.y) * 0.35
+			godot_vel.x *= 0.8
+
+	tick += 1
+	return get_summary()
+
+
+func _sample_telemetry() -> Dictionary:
+	var aero_pos: Vector2 = godot_to_aero_pos(godot_pos)
+	var origin_foot: Vector2 = Vector2(aero_pos.x, aero_pos.y - LANDER_HALF_HEIGHT)
+	var down_dir: Vector2 = Vector2(0.0, -1.0)
+	var left_dir: Vector2 = Vector2(-sin(deg_to_rad(CLEARANCE_ANGLE_DEG)), -cos(deg_to_rad(CLEARANCE_ANGLE_DEG)))
+	var right_dir: Vector2 = Vector2(sin(deg_to_rad(CLEARANCE_ANGLE_DEG)), -cos(deg_to_rad(CLEARANCE_ANGLE_DEG)))
+
+	var alt: float = raycast_terrain_aero(origin_foot, down_dir, level)
+	var clr_l: float = raycast_terrain_aero(aero_pos, left_dir, level)
+	var clr_r: float = raycast_terrain_aero(aero_pos, right_dir, level)
+	var wind_aero: Vector2 = wind_model.sample_wind(alt, float(tick) * FIXED_DT)
+
+	return build_telemetry(
+		godot_pos,
+		godot_vel,
+		godot_rot,
+		godot_ang_vel,
+		fuel,
+		hull_damage,
+		wind_aero,
+		alt,
+		clr_l,
+		clr_r,
+		level,
+		tick
+	)
+
+
+func get_summary() -> Dictionary:
+	var aero_pos: Vector2 = godot_to_aero_pos(godot_pos)
+	var aero_vel: Vector2 = godot_to_aero_vel(godot_vel)
+	var summary: Dictionary = {
+		"level_id": str(level.get("level_id", "")),
+		"seed": seed_value,
+		"status": status,
+		"tick": tick,
+		"score": score,
+		"pos_x": aero_pos.x,
+		"pos_y": aero_pos.y,
+		"vx": aero_vel.x,
+		"vy": aero_vel.y,
+		"angle": godot_rot_to_aero_angle_deg(godot_rot),
+		"angular_vel": rad_to_deg(godot_ang_vel),
+		"fuel": fuel,
+		"hull_damage": hull_damage,
+		"command_count": recorder.input_log.size(),
+	}
+	summary["hash"] = compute_run_hash(summary)
+	return summary

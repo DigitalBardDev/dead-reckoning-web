@@ -1,0 +1,7 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/levels/level_base.gd" id="1_level"]
+
+[node name="Level1Calibration" type="Node2D"]
+script = ExtResource("1_level")
+level_id = "calibration"

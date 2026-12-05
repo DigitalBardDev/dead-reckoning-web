@@ -1,6 +1,7 @@
 extends SceneTree
 
 const TestVm = preload("res://tests/tier1/test_vm.gd")
+const TestSim = preload("res://tests/tier1/test_sim.gd")
 
 var _failures: Array[String] = []
 
@@ -28,6 +29,12 @@ func _run_all() -> void:
 	print("[TIER1] VM suite executed %d test(s)." % int(vm_res["tests_run"]))
 	for err in vm_res["failures"]:
 		_failures.append("[VM] " + str(err))
+
+	var sim_suite = TestSim.new()
+	var sim_res: Dictionary = sim_suite.run_all()
+	print("[TIER1] Sim suite executed %d test(s)." % int(sim_res["tests_run"]))
+	for err in sim_res["failures"]:
+		_failures.append("[SIM] " + str(err))
 
 
 func _assert_eq(actual: Variant, expected: Variant, label: String) -> void:

@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GODOT_VERSION: "4.7.1-stable"
+
+jobs:
+  tier1:
+    name: Tier 1 — Filename Lint & Headless Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Lint repository filenames (lowercase snake_case)
+        run: python3 tools/lint_filenames.py
+
+      - name: Cache Godot headless binary
+        id: cache-godot
+        uses: actions/cache@v4.2.3
+        with:
+          path: ~/.local/share/godot-ci
+          key: godot-linux-x86_64-${{ env.GODOT_VERSION }}
+
+      - name: Download pinned Godot binary
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.local/share/godot-ci
+          ZIP_NAME="Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/${ZIP_NAME}"
+          curl -fSL "$URL" -o "/tmp/${ZIP_NAME}"
+          unzip -q -o "/tmp/${ZIP_NAME}" -d ~/.local/share/godot-ci
+          chmod +x ~/.local/share/godot-ci/"Godot_v${GODOT_VERSION}_linux.x86_64"
+          rm -f "/tmp/${ZIP_NAME}"
+
+      - name: Run Tier 1 headless test suite
+        run: |
+          set -euo pipefail
+          GODOT_BIN="$HOME/.local/share/godot-ci/Godot_v${GODOT_VERSION}_linux.x86_64"
+          "$GODOT_BIN" --headless --path . --script res://tests/tier1/run_tier1.gd

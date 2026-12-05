@@ -1,0 +1,9 @@
+# Godot 4+ specific ignores
+.godot/
+/android/
+
+# Local build & export outputs
+build/
+
+# Environment & local secrets
+.env

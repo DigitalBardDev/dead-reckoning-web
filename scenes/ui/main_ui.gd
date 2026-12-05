@@ -1,0 +1,702 @@
+extends Control
+
+const LevelDefinitions = preload("res://core/sim/level_definitions.gd")
+const Scoring = preload("res://core/sim/scoring.gd")
+const SimControllerScript = preload("res://core/sim/simulation_controller.gd")
+const StarterTemplate = preload("res://core/sim/starter_template.gd")
+const WebBridgeScript = preload("res://core/sim/web_bridge.gd")
+const DslHighlighterScript = preload("res://scenes/ui/dsl_syntax_highlighter.gd")
+const GameCameraScript = preload("res://scenes/ui/game_camera.gd")
+
+const CONSOLE_RING_CAPACITY: int = 64
+const ERROR_LINE_BG := Color(0.55, 0.14, 0.16, 0.55)
+const CLEAR_LINE_BG := Color(0.0, 0.0, 0.0, 0.0)
+
+var _sim_controller: Node2D = null
+var _camera: Camera2D = null
+var _web_bridge = WebBridgeScript.new()
+var _seed_rng := RandomNumberGenerator.new()
+
+var _level_ids: PackedStringArray = LevelDefinitions.get_all_level_ids()
+var _current_level_id: String = "calibration"
+var _current_seed: int = 1001
+var _current_mode: String = SimControllerScript.MODE_AUTOPILOT
+var _sim_speed: float = 1.0
+var _is_paused: bool = false
+
+var _console_lines: Array[String] = []
+var _highlighted_error_lines: Array[int] = []
+var _last_seen_debug_seq: int = 0
+var _last_summary: Dictionary = {}
+
+# UI node references
+var _toggle_pane_btn: Button
+var _launch_btn: Button
+var _pause_btn: Button
+var _speed_1x_btn: Button
+var _speed_2x_btn: Button
+var _speed_4x_btn: Button
+var _reset_btn: Button
+
+var _left_pane: PanelContainer
+var _level_select: OptionButton
+var _seed_spin: SpinBox
+var _randomize_seed_btn: Button
+var _mode_select: OptionButton
+var _code_edit: CodeEdit
+var _console_output: TextEdit
+
+var _hud_label: Label
+var _manual_hint_label: Label
+
+var _summary_modal: PanelContainer
+var _summary_status_label: Label
+var _summary_score_label: Label
+var _summary_breakdown_label: Label
+var _summary_next_btn: Button
+
+
+func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	_seed_rng.seed = 20261205
+	Engine.max_physics_steps_per_frame = 16
+
+	_build_ui()
+	_wire_signals()
+	_configure_web_bridge()
+
+	_code_edit.text = StarterTemplate.LEVEL_1_STARTER
+	_preview_current_selection()
+	_web_bridge.set_ready(true)
+
+
+func _exit_tree() -> void:
+	Engine.time_scale = 1.0
+	if get_tree() != null:
+		get_tree().paused = false
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event.is_action_pressed("restart_run"):
+		if _code_edit != null and _code_edit.has_focus():
+			return
+		_on_reset_pressed()
+		get_viewport().set_input_as_handled()
+
+
+func get_web_bridge():
+	return _web_bridge
+
+
+func get_simulation_controller() -> Node2D:
+	return _sim_controller
+
+
+func get_code_text() -> String:
+	return _code_edit.text if _code_edit != null else ""
+
+
+func set_code_text(src: String) -> void:
+	if _code_edit != null:
+		_code_edit.text = src
+
+
+func _build_ui() -> void:
+	var root_bg := ColorRect.new()
+	root_bg.color = Color(0.06, 0.08, 0.12, 1.0)
+	root_bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(root_bg)
+
+	var outer_vbox := VBoxContainer.new()
+	outer_vbox.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	outer_vbox.add_theme_constant_override("separation", 4)
+	add_child(outer_vbox)
+
+	# Top Run Controls Bar
+	var top_bar_panel := PanelContainer.new()
+	outer_vbox.add_child(top_bar_panel)
+
+	var top_bar := HBoxContainer.new()
+	top_bar.add_theme_constant_override("separation", 8)
+	top_bar_panel.add_child(top_bar)
+
+	_toggle_pane_btn = Button.new()
+	_toggle_pane_btn.text = "◀ Editor"
+	top_bar.add_child(_toggle_pane_btn)
+
+	var title_lbl := Label.new()
+	title_lbl.text = "DEAD RECKONING"
+	top_bar.add_child(title_lbl)
+
+	var spacer := Control.new()
+	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	top_bar.add_child(spacer)
+
+	_launch_btn = Button.new()
+	_launch_btn.text = "Launch / Run"
+	top_bar.add_child(_launch_btn)
+
+	_pause_btn = Button.new()
+	_pause_btn.text = "Pause"
+	_pause_btn.toggle_mode = true
+	top_bar.add_child(_pause_btn)
+
+	_speed_1x_btn = Button.new()
+	_speed_1x_btn.text = "1x"
+	_speed_1x_btn.toggle_mode = true
+	_speed_1x_btn.button_pressed = true
+	top_bar.add_child(_speed_1x_btn)
+
+	_speed_2x_btn = Button.new()
+	_speed_2x_btn.text = "2x"
+	_speed_2x_btn.toggle_mode = true
+	top_bar.add_child(_speed_2x_btn)
+
+	_speed_4x_btn = Button.new()
+	_speed_4x_btn.text = "4x"
+	_speed_4x_btn.toggle_mode = true
+	top_bar.add_child(_speed_4x_btn)
+
+	_reset_btn = Button.new()
+	_reset_btn.text = "Reset"
+	top_bar.add_child(_reset_btn)
+
+	# Main Split-Pane Layout
+	var split := HSplitContainer.new()
+	split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	split.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	split.split_offset = 440
+	outer_vbox.add_child(split)
+
+	# Left Pane (Collapsible Code & Controls)
+	_left_pane = PanelContainer.new()
+	_left_pane.custom_minimum_size = Vector2(360.0, 0.0)
+	_left_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	split.add_child(_left_pane)
+
+	var left_vbox := VBoxContainer.new()
+	left_vbox.add_theme_constant_override("separation", 6)
+	_left_pane.add_child(left_vbox)
+
+	# Level Selector Row
+	var level_row := HBoxContainer.new()
+	level_row.add_theme_constant_override("separation", 6)
+	left_vbox.add_child(level_row)
+
+	var lvl_lbl := Label.new()
+	lvl_lbl.text = "Level:"
+	level_row.add_child(lvl_lbl)
+
+	_level_select = OptionButton.new()
+	_level_select.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	for lid in _level_ids:
+		var cfg: Dictionary = LevelDefinitions.get_level(lid)
+		_level_select.add_item(str(cfg["display_name"]))
+	level_row.add_child(_level_select)
+
+	# Seed + Mode Row
+	var seed_mode_row := HBoxContainer.new()
+	seed_mode_row.add_theme_constant_override("separation", 6)
+	left_vbox.add_child(seed_mode_row)
+
+	var seed_lbl := Label.new()
+	seed_lbl.text = "Seed:"
+	seed_mode_row.add_child(seed_lbl)
+
+	_seed_spin = SpinBox.new()
+	_seed_spin.min_value = 0
+	_seed_spin.max_value = 999999
+	_seed_spin.step = 1
+	_seed_spin.value = _current_seed
+	_seed_spin.custom_minimum_size = Vector2(96.0, 0.0)
+	seed_mode_row.add_child(_seed_spin)
+
+	_randomize_seed_btn = Button.new()
+	_randomize_seed_btn.text = "Randomize"
+	seed_mode_row.add_child(_randomize_seed_btn)
+
+	var mode_lbl := Label.new()
+	mode_lbl.text = "Mode:"
+	seed_mode_row.add_child(mode_lbl)
+
+	_mode_select = OptionButton.new()
+	_mode_select.add_item("Manual")
+	_mode_select.add_item("Autopilot")
+	_mode_select.select(1)
+	_mode_select.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	seed_mode_row.add_child(_mode_select)
+
+	# Editor Utility Buttons
+	var editor_tools := HBoxContainer.new()
+	editor_tools.add_theme_constant_override("separation", 6)
+	left_vbox.add_child(editor_tools)
+
+	var template_btn := Button.new()
+	template_btn.name = "LoadTemplateBtn"
+	template_btn.text = "Load Starter Template"
+	template_btn.pressed.connect(_on_load_template_pressed)
+	editor_tools.add_child(template_btn)
+
+	var copy_btn := Button.new()
+	copy_btn.name = "CopyBtn"
+	copy_btn.text = "Copy"
+	copy_btn.pressed.connect(_on_copy_pressed)
+	editor_tools.add_child(copy_btn)
+
+	var paste_btn := Button.new()
+	paste_btn.name = "PasteBtn"
+	paste_btn.text = "Paste"
+	paste_btn.pressed.connect(_on_paste_pressed)
+	editor_tools.add_child(paste_btn)
+
+	# CodeEdit with Syntax Highlighting & Line Numbers
+	_code_edit = CodeEdit.new()
+	_code_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_code_edit.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_code_edit.gutters_draw_line_numbers = true
+	_code_edit.highlight_current_line = true
+	_code_edit.indent_automatic = true
+	_code_edit.syntax_highlighter = DslHighlighterScript.new()
+	left_vbox.add_child(_code_edit)
+
+	# Ring-Buffered Error / Debug Console
+	var console_header := Label.new()
+	console_header.text = "Console (Errors & Debug — 64-entry ring buffer)"
+	left_vbox.add_child(console_header)
+
+	_console_output = TextEdit.new()
+	_console_output.editable = false
+	_console_output.custom_minimum_size = Vector2(0.0, 140.0)
+	_console_output.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+	left_vbox.add_child(_console_output)
+
+	# Right Pane (Viewport + HUD + Summary Modal)
+	var right_pane := Control.new()
+	right_pane.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	right_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	right_pane.clip_contents = true
+	split.add_child(right_pane)
+
+	var vp_container := SubViewportContainer.new()
+	vp_container.stretch = true
+	vp_container.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	right_pane.add_child(vp_container)
+
+	var sub_vp := SubViewport.new()
+	sub_vp.handle_input_locally = false
+	sub_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	vp_container.add_child(sub_vp)
+
+	# Sky backdrop inside viewport world
+	var world_bg := Polygon2D.new()
+	world_bg.z_index = -100
+	world_bg.color = Color(0.04, 0.06, 0.10, 1.0)
+	world_bg.polygon = PackedVector2Array([
+		Vector2(-3000.0, -3000.0),
+		Vector2(3000.0, -3000.0),
+		Vector2(3000.0, 3000.0),
+		Vector2(-3000.0, 3000.0),
+	])
+	sub_vp.add_child(world_bg)
+
+	_sim_controller = SimControllerScript.new()
+	_sim_controller.name = "SimulationController"
+	sub_vp.add_child(_sim_controller)
+
+	_camera = GameCameraScript.new()
+	_camera.name = "GameCamera"
+	sub_vp.add_child(_camera)
+
+	# Compact HUD Overlay (top-left)
+	var hud_panel := PanelContainer.new()
+	hud_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hud_panel.position = Vector2(12.0, 12.0)
+	right_pane.add_child(hud_panel)
+
+	_hud_label = Label.new()
+	_hud_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_hud_label.text = "ALT: -- | VX: -- | VY: -- | ANG: --\nFUEL: -- | HULL: -- | WIND_X: -- | TICK: 0 | MODE: AUTOPILOT"
+	hud_panel.add_child(_hud_label)
+
+	# Manual Controls Hint (bottom-left)
+	_manual_hint_label = Label.new()
+	_manual_hint_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_manual_hint_label.anchor_left = 0.0
+	_manual_hint_label.anchor_top = 1.0
+	_manual_hint_label.anchor_bottom = 1.0
+	_manual_hint_label.offset_left = 12.0
+	_manual_hint_label.offset_top = -30.0
+	_manual_hint_label.text = "Manual: W/↑ Main | A/D Lat | Q/E Rot | Shift Fine (25%) | R Reset"
+	_manual_hint_label.visible = false
+	right_pane.add_child(_manual_hint_label)
+
+	# End-of-Run Summary Modal (centered)
+	_build_summary_modal(right_pane)
+
+
+func _build_summary_modal(parent_node: Control) -> void:
+	_summary_modal = PanelContainer.new()
+	_summary_modal.visible = false
+	_summary_modal.anchor_left = 0.5
+	_summary_modal.anchor_top = 0.5
+	_summary_modal.anchor_right = 0.5
+	_summary_modal.anchor_bottom = 0.5
+	_summary_modal.offset_left = -210.0
+	_summary_modal.offset_top = -155.0
+	_summary_modal.offset_right = 210.0
+	_summary_modal.offset_bottom = 155.0
+	parent_node.add_child(_summary_modal)
+
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 8)
+	_summary_modal.add_child(vbox)
+
+	_summary_status_label = Label.new()
+	_summary_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_summary_status_label.text = "LANDED"
+	vbox.add_child(_summary_status_label)
+
+	_summary_score_label = Label.new()
+	_summary_score_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_summary_score_label.text = "Score: 0 / 1000"
+	vbox.add_child(_summary_score_label)
+
+	_summary_breakdown_label = Label.new()
+	_summary_breakdown_label.text = ""
+	vbox.add_child(_summary_breakdown_label)
+
+	var btn_row := HBoxContainer.new()
+	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	btn_row.add_theme_constant_override("separation", 8)
+	vbox.add_child(btn_row)
+
+	var retry_btn := Button.new()
+	retry_btn.text = "Retry Seed"
+	retry_btn.pressed.connect(_on_launch_pressed)
+	btn_row.add_child(retry_btn)
+
+	_summary_next_btn = Button.new()
+	_summary_next_btn.text = "Next Level"
+	_summary_next_btn.pressed.connect(_on_next_level_pressed)
+	btn_row.add_child(_summary_next_btn)
+
+	var close_btn := Button.new()
+	close_btn.text = "Dismiss"
+	close_btn.pressed.connect(func(): _summary_modal.visible = false)
+	btn_row.add_child(close_btn)
+
+
+func _wire_signals() -> void:
+	_toggle_pane_btn.pressed.connect(_on_toggle_pane_pressed)
+	_launch_btn.pressed.connect(_on_launch_pressed)
+	_pause_btn.toggled.connect(_on_pause_toggled)
+	_speed_1x_btn.pressed.connect(func(): _set_sim_speed(1.0))
+	_speed_2x_btn.pressed.connect(func(): _set_sim_speed(2.0))
+	_speed_4x_btn.pressed.connect(func(): _set_sim_speed(4.0))
+	_reset_btn.pressed.connect(_on_reset_pressed)
+
+	_level_select.item_selected.connect(_on_level_selected)
+	_seed_spin.value_changed.connect(_on_seed_changed)
+	_randomize_seed_btn.pressed.connect(_on_randomize_seed_pressed)
+	_mode_select.item_selected.connect(_on_mode_selected)
+
+	_sim_controller.telemetry_updated.connect(_on_telemetry_updated)
+	_sim_controller.run_finished.connect(_on_run_finished)
+	_sim_controller.vm_fault_recorded.connect(_on_vm_fault_recorded)
+
+
+func _configure_web_bridge() -> void:
+	_web_bridge.configure_qa_handlers(
+		Callable(self, "_qa_load_script"),
+		Callable(self, "_qa_start_run"),
+		Callable(self, "_qa_get_result")
+	)
+
+
+func _qa_load_script(src: String) -> Dictionary:
+	set_code_text(src)
+	_clear_error_highlights()
+	var res: Dictionary = _sim_controller.compile_script_preview(src)
+	if not res["ok"]:
+		for err in res["errors"]:
+			_highlight_error_line(int(err["line"]))
+			_push_console("[COMPILE L%d] %s" % [int(err["line"]), str(err["message"])])
+	return {
+		"ok": res["ok"],
+		"errors": res["errors"],
+	}
+
+
+func _qa_start_run(level_id: String, seed_val: int, mode: String) -> Dictionary:
+	var idx: int = _level_ids.find(level_id)
+	if idx < 0:
+		return {"ok": false, "error": "Unknown level_id '%s'." % level_id}
+	_current_level_id = level_id
+	_level_select.select(idx)
+	_current_seed = seed_val
+	_seed_spin.value = seed_val
+	_current_mode = mode if (mode == SimControllerScript.MODE_MANUAL or mode == SimControllerScript.MODE_AUTOPILOT) else SimControllerScript.MODE_AUTOPILOT
+	_mode_select.select(0 if _current_mode == SimControllerScript.MODE_MANUAL else 1)
+	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
+	return _start_active_run()
+
+
+func _qa_get_result() -> Dictionary:
+	var summary: Dictionary = _last_summary if not _last_summary.is_empty() else _sim_controller.get_run_summary()
+	var out: Dictionary = summary.duplicate(true)
+	out["ready"] = _web_bridge.qa_is_ready()
+	return out
+
+
+func _on_toggle_pane_pressed() -> void:
+	_left_pane.visible = not _left_pane.visible
+	_toggle_pane_btn.text = "◀ Editor" if _left_pane.visible else "▶ Editor"
+
+
+func _on_level_selected(index: int) -> void:
+	if index >= 0 and index < _level_ids.size():
+		_current_level_id = _level_ids[index]
+		_preview_current_selection()
+
+
+func _on_seed_changed(val: float) -> void:
+	_current_seed = int(val)
+	if not _sim_controller.is_running():
+		_preview_current_selection()
+
+
+func _on_randomize_seed_pressed() -> void:
+	_current_seed = _seed_rng.randi_range(1, 999999)
+	_seed_spin.value = _current_seed
+	_preview_current_selection()
+
+
+func _on_mode_selected(index: int) -> void:
+	_current_mode = SimControllerScript.MODE_MANUAL if index == 0 else SimControllerScript.MODE_AUTOPILOT
+	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
+
+
+func _on_load_template_pressed() -> void:
+	_code_edit.text = StarterTemplate.LEVEL_1_STARTER
+	_clear_error_highlights()
+	_push_console("[INFO] Loaded Level 1 starter PD autopilot template.")
+
+
+func _on_copy_pressed() -> void:
+	_web_bridge.copy_text(_code_edit.text)
+	_push_console("[INFO] Script copied to clipboard.")
+
+
+func _on_paste_pressed() -> void:
+	_web_bridge.request_paste(Callable(self, "_on_pasted_text_received"))
+
+
+func _on_pasted_text_received(pasted: String) -> void:
+	if pasted.is_empty():
+		return
+	_code_edit.text = pasted
+	_clear_error_highlights()
+	_push_console("[INFO] Script pasted from clipboard.")
+
+
+func _on_launch_pressed() -> void:
+	_start_active_run()
+
+
+func _start_active_run() -> Dictionary:
+	_summary_modal.visible = false
+	_last_summary.clear()
+	_clear_error_highlights()
+	_last_seen_debug_seq = 0
+	_set_paused(false)
+
+	if _current_mode == SimControllerScript.MODE_MANUAL:
+		_code_edit.release_focus()
+
+	var script_src: String = _code_edit.text if _current_mode == SimControllerScript.MODE_AUTOPILOT else ""
+	var res: Dictionary = _sim_controller.start_run(_current_level_id, _current_seed, _current_mode, script_src)
+	if not res["ok"]:
+		if res.has("errors"):
+			for err in res["errors"]:
+				_highlight_error_line(int(err["line"]))
+				_push_console("[COMPILE L%d] %s" % [int(err["line"]), str(err["message"])])
+		elif res.has("error"):
+			_push_console("[ERROR] %s" % str(res["error"]))
+		return res
+
+	_push_console("[RUN] Started %s (seed=%d, mode=%s)" % [_current_level_id, _current_seed, _current_mode])
+	_snap_camera()
+	return res
+
+
+func _on_pause_toggled(pressed: bool) -> void:
+	_set_paused(pressed)
+
+
+func _set_paused(paused: bool) -> void:
+	_is_paused = paused
+	if _pause_btn.button_pressed != paused:
+		_pause_btn.set_pressed_no_signal(paused)
+	_pause_btn.text = "Resume" if paused else "Pause"
+	if get_tree() != null:
+		get_tree().paused = paused
+
+
+func _set_sim_speed(speed: float) -> void:
+	_sim_speed = speed
+	Engine.time_scale = _sim_speed
+	_speed_1x_btn.set_pressed_no_signal(is_equal_approx(speed, 1.0))
+	_speed_2x_btn.set_pressed_no_signal(is_equal_approx(speed, 2.0))
+	_speed_4x_btn.set_pressed_no_signal(is_equal_approx(speed, 4.0))
+
+
+func _on_reset_pressed() -> void:
+	_set_paused(false)
+	_summary_modal.visible = false
+	_last_summary.clear()
+	_preview_current_selection()
+
+
+func _on_next_level_pressed() -> void:
+	var idx: int = _level_ids.find(_current_level_id)
+	if idx >= 0 and idx + 1 < _level_ids.size():
+		_level_select.select(idx + 1)
+		_current_level_id = _level_ids[idx + 1]
+	_summary_modal.visible = false
+	_preview_current_selection()
+
+
+func _preview_current_selection() -> void:
+	_sim_controller.preview_level(_current_level_id, _current_seed, _current_mode)
+	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
+	_snap_camera()
+
+
+func _snap_camera() -> void:
+	var lander: RigidBody2D = _sim_controller.get_lander()
+	if lander != null and _camera != null:
+		var tel: Dictionary = _sim_controller.get_last_telemetry()
+		_camera.snap_to_targets(lander.global_position, _sim_controller.get_pad_godot_pos(), float(tel.get("altitude", 300.0)))
+
+
+func _on_telemetry_updated(tel: Dictionary) -> void:
+	var mode_tag: String = _sim_controller.get_mode().to_upper()
+	_hud_label.text = (
+		"ALT: %6.1f  |  VX: %6.2f  |  VY: %6.2f  |  ANG: %6.1f°\n"
+		+ "FUEL: %5.1f%%  |  HULL: %5.1f%%  |  WIND_X: %6.1f N  |  TICK: %d  |  %s"
+	) % [
+		float(tel["altitude"]),
+		float(tel["vx"]),
+		float(tel["vy"]),
+		float(tel["angle"]),
+		float(tel["fuel"]),
+		float(tel["hull_damage"]),
+		float(tel["wind_x"]),
+		int(tel["tick"]),
+		mode_tag,
+	]
+
+	var lander: RigidBody2D = _sim_controller.get_lander()
+	if lander != null and _camera != null:
+		_camera.set_targets(lander.global_position, _sim_controller.get_pad_godot_pos(), float(tel["altitude"]))
+
+	# Sync newly logged debug() entries from VM ring buffer using monotonic seq IDs.
+	var dbg_log: Array[Dictionary] = _sim_controller.get_debug_log()
+	for entry in dbg_log:
+		var seq: int = int(entry.get("seq", 0))
+		if seq > _last_seen_debug_seq:
+			_last_seen_debug_seq = seq
+			_push_console("[DBG T%d L%d] %s = %s" % [
+				int(entry["tick"]),
+				int(entry["line"]),
+				str(entry["label"]),
+				str(entry["value"]),
+			])
+
+
+func _on_vm_fault_recorded(fault: Dictionary) -> void:
+	_clear_error_highlights()
+	_highlight_error_line(int(fault["line"]))
+	_push_console("[FAULT T%d L%d] %s: %s" % [
+		int(fault["tick"]),
+		int(fault["line"]),
+		str(fault["code"]),
+		str(fault["message"]),
+	])
+
+
+func _on_run_finished(summary: Dictionary) -> void:
+	_last_summary = summary.duplicate(true)
+	var disp: String = str(summary.get("display_status", summary.get("status", "")))
+	var final_score: int = int(summary.get("score", 0))
+	var bd: Dictionary = summary.get("score_breakdown", {})
+
+	_summary_status_label.text = disp
+	match disp:
+		"LANDED":
+			_summary_status_label.modulate = Color(0.35, 0.95, 0.55, 1.0)
+		"ROUGH LANDING":
+			_summary_status_label.modulate = Color(0.98, 0.80, 0.30, 1.0)
+		_:
+			_summary_status_label.modulate = Color(0.98, 0.35, 0.35, 1.0)
+
+	_summary_score_label.text = "Score: %d / 1000" % final_score
+	_summary_breakdown_label.text = (
+		"Level: %s\n"
+		+ "Seed: %d  |  Mode: %s  |  Ticks: %d\n"
+		+ "----------------------------------------\n"
+		+ "Precision Bonus:   +%6.1f / 400\n"
+		+ "Fuel Efficiency:   +%6.1f / 350\n"
+		+ "Completion Time:   +%6.1f / 250\n"
+		+ "Hull Damage (%.1f%%): -%6.1f\n"
+		+ "Final Score:        %6d"
+	) % [
+		str(summary.get("level_name", _current_level_id)),
+		int(summary.get("seed", _current_seed)),
+		str(summary.get("mode", _current_mode)),
+		int(summary.get("tick", 0)),
+		float(bd.get("precision_pts", 0.0)),
+		float(bd.get("fuel_pts", 0.0)),
+		float(bd.get("time_pts", 0.0)),
+		float(summary.get("hull_damage", 0.0)),
+		float(bd.get("damage_penalty", 0.0)),
+		final_score,
+	]
+
+	var idx: int = _level_ids.find(_current_level_id)
+	_summary_next_btn.visible = (idx >= 0 and idx + 1 < _level_ids.size())
+	_summary_modal.visible = true
+	_push_console("[FINISH] %s — Score %d (seed=%d, ticks=%d)" % [
+		disp,
+		final_score,
+		int(summary.get("seed", _current_seed)),
+		int(summary.get("tick", 0)),
+	])
+
+
+func _highlight_error_line(one_based_line: int) -> void:
+	if _code_edit == null or one_based_line <= 0:
+		return
+	var line_idx: int = clampi(one_based_line - 1, 0, max(0, _code_edit.get_line_count() - 1))
+	_code_edit.set_line_background_color(line_idx, ERROR_LINE_BG)
+	if not (line_idx in _highlighted_error_lines):
+		_highlighted_error_lines.append(line_idx)
+
+
+func _clear_error_highlights() -> void:
+	if _code_edit == null:
+		return
+	var line_count: int = _code_edit.get_line_count()
+	for idx in _highlighted_error_lines:
+		if idx >= 0 and idx < line_count:
+			_code_edit.set_line_background_color(idx, CLEAR_LINE_BG)
+	_highlighted_error_lines.clear()
+
+
+func _push_console(line: String) -> void:
+	_console_lines.append(line)
+	while _console_lines.size() > CONSOLE_RING_CAPACITY:
+		_console_lines.pop_front()
+	if _console_output != null:
+		_console_output.text = "\n".join(_console_lines)
+		_console_output.scroll_vertical = _console_output.get_line_count()

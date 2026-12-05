@@ -2,11 +2,16 @@ extends SceneTree
 
 const TestVm = preload("res://tests/tier1/test_vm.gd")
 const TestSim = preload("res://tests/tier1/test_sim.gd")
+const TestUi = preload("res://tests/tier1/test_ui.gd")
 
 var _failures: Array[String] = []
+var _ran: bool = false
 
 
-func _init() -> void:
+func _process(_delta: float) -> bool:
+	if _ran:
+		return true
+	_ran = true
 	_run_all()
 	if _failures.is_empty():
 		print("[TIER1] PASS: All Tier 1 checks passed.")
@@ -17,6 +22,7 @@ func _init() -> void:
 			printerr("[TIER1] FAIL: " + msg)
 		printerr("[TIER1] %d check(s) failed." % _failures.size())
 		quit(1)
+	return true
 
 
 func _run_all() -> void:
@@ -35,6 +41,12 @@ func _run_all() -> void:
 	print("[TIER1] Sim suite executed %d test(s)." % int(sim_res["tests_run"]))
 	for err in sim_res["failures"]:
 		_failures.append("[SIM] " + str(err))
+
+	var ui_suite = TestUi.new()
+	var ui_res: Dictionary = ui_suite.run_all(root)
+	print("[TIER1] UI suite executed %d test(s)." % int(ui_res["tests_run"]))
+	for err in ui_res["failures"]:
+		_failures.append("[UI] " + str(err))
 
 
 func _assert_eq(actual: Variant, expected: Variant, label: String) -> void:

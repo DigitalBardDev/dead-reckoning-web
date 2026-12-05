@@ -53,7 +53,7 @@ func _build_landing_pad() -> void:
 	pad_body.add_child(col)
 
 	var visual := Polygon2D.new()
-	visual.color = Color(0.22, 0.82, 0.48, 1.0)
+	visual.color = Color(0.18, 0.72, 0.44, 1.0)
 	visual.polygon = PackedVector2Array([
 		Vector2(-pad_w * 0.5, -PAD_THICKNESS * 0.5),
 		Vector2(pad_w * 0.5, -PAD_THICKNESS * 0.5),
@@ -61,6 +61,39 @@ func _build_landing_pad() -> void:
 		Vector2(-pad_w * 0.5, PAD_THICKNESS * 0.5),
 	])
 	pad_body.add_child(visual)
+
+	# Safe-zone footprint markers (exact center bounds for clean touchdown)
+	var safe_half: float = maxf(0.0, pad_w * 0.5 - SimState.LANDER_HALF_WIDTH)
+	var safe_strip := Polygon2D.new()
+	safe_strip.color = Color(0.42, 0.96, 0.64, 0.95)
+	safe_strip.polygon = PackedVector2Array([
+		Vector2(-safe_half, -PAD_THICKNESS * 0.5),
+		Vector2(safe_half, -PAD_THICKNESS * 0.5),
+		Vector2(safe_half, -PAD_THICKNESS * 0.5 + 3.0),
+		Vector2(-safe_half, -PAD_THICKNESS * 0.5 + 3.0),
+	])
+	pad_body.add_child(safe_strip)
+
+	for side in [-1.0, 1.0]:
+		var beacon := Polygon2D.new()
+		beacon.color = Color(0.98, 0.82, 0.25, 1.0)
+		var bx: float = side * safe_half
+		beacon.polygon = PackedVector2Array([
+			Vector2(bx - 2.0, -PAD_THICKNESS * 0.5 - 6.0),
+			Vector2(bx + 2.0, -PAD_THICKNESS * 0.5 - 6.0),
+			Vector2(bx + 2.0, -PAD_THICKNESS * 0.5),
+			Vector2(bx - 2.0, -PAD_THICKNESS * 0.5),
+		])
+		pad_body.add_child(beacon)
+
+	var center_tick := Polygon2D.new()
+	center_tick.color = Color(0.95, 1.0, 0.95, 1.0)
+	center_tick.polygon = PackedVector2Array([
+		Vector2(-4.0, -PAD_THICKNESS * 0.5),
+		Vector2(4.0, -PAD_THICKNESS * 0.5),
+		Vector2(0.0, -PAD_THICKNESS * 0.5 + 6.0),
+	])
+	pad_body.add_child(center_tick)
 
 	add_child(pad_body)
 
@@ -87,8 +120,15 @@ func _build_terrain_side(node_name: String, aero_surface: PackedVector2Array) ->
 	body.add_child(col)
 
 	var visual := Polygon2D.new()
-	visual.color = Color(0.36, 0.31, 0.28, 1.0)
+	visual.color = Color(0.24, 0.22, 0.24, 1.0)
 	visual.polygon = poly
 	body.add_child(visual)
+
+	var ridge := Line2D.new()
+	ridge.width = 2.0
+	ridge.default_color = Color(0.62, 0.56, 0.52, 1.0)
+	for pt in aero_surface:
+		ridge.add_point(SimState.aero_to_godot_pos(pt))
+	body.add_child(ridge)
 
 	add_child(body)

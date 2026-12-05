@@ -37,8 +37,32 @@ polygon = PackedVector2Array(6, 6, 10, 6, 16, 18, 13, 18)
 [node name="PlumeUp" type="Polygon2D" parent="Visuals"]
 visible = false
 position = Vector2(0, 10)
-color = Color(1, 0.62, 0.16, 0.9)
+color = Color(1, 0.62, 0.16, 0.92)
 polygon = PackedVector2Array(-6, 0, 6, 0, 0, 24)
+
+[node name="PlumeLeft" type="Polygon2D" parent="Visuals"]
+visible = false
+position = Vector2(13, 0)
+color = Color(0.56, 0.86, 1, 0.9)
+polygon = PackedVector2Array(0, -3, 14, 0, 0, 3)
+
+[node name="PlumeRight" type="Polygon2D" parent="Visuals"]
+visible = false
+position = Vector2(-13, 0)
+color = Color(0.56, 0.86, 1, 0.9)
+polygon = PackedVector2Array(0, -3, -14, 0, 0, 3)
+
+[node name="PlumeCw" type="Polygon2D" parent="Visuals"]
+visible = false
+position = Vector2(-10, -14)
+color = Color(1, 0.85, 0.42, 0.9)
+polygon = PackedVector2Array(0, -2, -10, 0, 0, 2)
+
+[node name="PlumeCcw" type="Polygon2D" parent="Visuals"]
+visible = false
+position = Vector2(10, -14)
+color = Color(1, 0.85, 0.42, 0.9)
+polygon = PackedVector2Array(0, -2, 10, 0, 0, 2)
 
 [node name="SensorRig" type="Node2D" parent="."]
 

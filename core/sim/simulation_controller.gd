@@ -37,6 +37,58 @@ var _score: int = 0
 var _last_off_pad_hit_tick: int = -1000
 var _active: bool = false
 var _last_telemetry: Dictionary = {}
+var _last_score_breakdown: Dictionary = {}
+
+
+func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_PAUSABLE
+
+
+func compile_script_preview(script_source: String) -> Dictionary:
+	return DslVm.new().load_source(script_source)
+
+
+func preview_level(level_id: String, run_seed: int, mode: String = MODE_MANUAL) -> Dictionary:
+	var config: Dictionary = LevelDefinitions.get_level(level_id)
+	if config.is_empty():
+		return {"ok": false, "error": "Unknown level_id '%s'." % level_id}
+
+	_level_config = config
+	_seed = run_seed
+	_mode = mode
+	_wind_model.configure(str(_level_config["wind_mode"]), _seed)
+	_mount_level_and_lander()
+
+	_fuel = SimState.INITIAL_FUEL
+	_hull_damage = 0.0
+	_tick = 0
+	_status = Scoring.STATUS_RUNNING
+	_score = 0
+	_last_off_pad_hit_tick = -1000
+	_last_score_breakdown = {}
+	_active = false
+
+	if _lander != null:
+		_lander.freeze_lander()
+
+	var spawn_aero: Vector2 = _level_config["spawn_pos"]
+	var wind_aero: Vector2 = _wind_model.sample_wind(maxf(0.0, spawn_aero.y - SimState.LANDER_HALF_HEIGHT), 0.0)
+	_last_telemetry = SimState.build_telemetry(
+		SimState.aero_to_godot_pos(spawn_aero),
+		Vector2.ZERO,
+		deg_to_rad(float(_level_config["spawn_angle_deg"])),
+		0.0,
+		_fuel,
+		_hull_damage,
+		wind_aero,
+		maxf(0.0, spawn_aero.y - SimState.LANDER_HALF_HEIGHT),
+		SimState.RAYCAST_MAX_RANGE,
+		SimState.RAYCAST_MAX_RANGE,
+		_level_config,
+		0
+	)
+	telemetry_updated.emit(_last_telemetry)
+	return {"ok": true}
 
 
 func start_run(
@@ -74,6 +126,7 @@ func start_run(
 	_status = Scoring.STATUS_RUNNING
 	_score = 0
 	_last_off_pad_hit_tick = -1000
+	_last_score_breakdown = {}
 	_active = true
 
 	run_started.emit(level_id, _seed, _mode)
@@ -108,6 +161,32 @@ func get_lander() -> RigidBody2D:
 	return _lander
 
 
+func get_pad_godot_pos() -> Vector2:
+	if _level_config.is_empty():
+		return Vector2.ZERO
+	return SimState.aero_to_godot_pos(Vector2(float(_level_config["pad_x"]), float(_level_config["pad_y"])))
+
+
+func get_mode() -> String:
+	return _mode
+
+
+func is_running() -> bool:
+	return _active and _status == Scoring.STATUS_RUNNING
+
+
+func get_debug_log() -> Array[Dictionary]:
+	return _vm.get_debug_log()
+
+
+func get_fault_log() -> Array[Dictionary]:
+	return _vm.get_fault_log()
+
+
+func get_last_fault() -> Variant:
+	return _vm.get_last_fault()
+
+
 func get_vm():
 	return _vm
 
@@ -122,12 +201,31 @@ func get_run_summary() -> Dictionary:
 	var angle_deg: float = SimState.godot_rot_to_aero_angle_deg(_lander.rotation) if _lander else 0.0
 	var ang_vel_deg: float = rad_to_deg(_lander.angular_velocity) if _lander else 0.0
 
+	var display_status: String = _status
+	if _status == Scoring.STATUS_LANDED and _hull_damage > 0.0:
+		display_status = "ROUGH LANDING"
+
+	var breakdown: Dictionary = _last_score_breakdown.duplicate()
+	if breakdown.is_empty():
+		breakdown = {
+			"precision_pts": 0.0,
+			"fuel_pts": 0.0,
+			"time_pts": 0.0,
+			"damage_penalty": 0.0,
+			"raw": 0.0,
+			"final_score": _score,
+		}
+
 	var summary: Dictionary = {
 		"level_id": str(_level_config.get("level_id", "")),
+		"level_name": str(_level_config.get("display_name", "")),
 		"seed": _seed,
+		"mode": _mode,
 		"status": _status,
+		"display_status": display_status,
 		"tick": _tick,
 		"score": _score,
+		"score_breakdown": breakdown,
 		"pos_x": aero_pos.x,
 		"pos_y": aero_pos.y,
 		"vx": aero_vel.x,
@@ -137,6 +235,8 @@ func get_run_summary() -> Dictionary:
 		"fuel": _fuel,
 		"hull_damage": _hull_damage,
 		"command_count": _recorder.input_log.size(),
+		"fault_count": _vm.get_fault_log().size(),
+		"last_fault": _vm.get_last_fault(),
 	}
 	summary["hash"] = SimState.compute_run_hash(summary)
 	return summary
@@ -250,6 +350,16 @@ func _handle_contacts(contacts: Array[Dictionary]) -> void:
 		)
 		if td["on_pad_valid"]:
 			_hull_damage = float(td["hull_damage"])
+			if td["status"] == Scoring.STATUS_LANDED:
+				var dx_to_pad: float = float(_level_config["pad_x"]) - aero_pos.x
+				_last_score_breakdown = Scoring.compute_score_breakdown(
+					dx_to_pad,
+					float(_level_config["pad_width"]),
+					_fuel,
+					SimState.INITIAL_FUEL,
+					_tick,
+					_hull_damage
+				)
 			_conclude_run(str(td["status"]), int(td["score"]))
 			return
 		# Straddling the pad edge counts as off-pad contact.

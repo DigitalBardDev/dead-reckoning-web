@@ -18,6 +18,7 @@ var _initialized: bool = false
 var _globals: Array = []
 var _last_thrust: Dictionary = _zero_thrust()
 var _debug_log: Array[Dictionary] = []
+var _debug_seq: int = 0
 var _fault_log: Array[Dictionary] = []
 var _last_fault: Variant = null
 
@@ -51,6 +52,7 @@ func reset() -> void:
 			_globals[i] = 0.0
 	_last_thrust = _zero_thrust()
 	_debug_log.clear()
+	_debug_seq = 0
 	_fault_log.clear()
 	_last_fault = null
 
@@ -490,6 +492,8 @@ func _eval_math_builtin(builtin_id: int, args: PackedFloat64Array) -> float:
 
 
 func _push_debug(entry: Dictionary) -> void:
+	_debug_seq += 1
+	entry["seq"] = _debug_seq
 	_debug_log.append(entry)
 	while _debug_log.size() > DEBUG_RING_CAPACITY:
 		_debug_log.pop_front()

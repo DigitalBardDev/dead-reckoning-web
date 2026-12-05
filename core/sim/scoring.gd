@@ -161,6 +161,41 @@ static func check_corridor_or_timeout(
 	return {"aborted": false, "reason": "", "status": STATUS_RUNNING, "score": 0}
 
 
+static func compute_score_breakdown(
+	dx_to_pad: float,
+	pad_width: float,
+	fuel: float,
+	initial_fuel: float,
+	tick: int,
+	hull_damage: float
+) -> Dictionary:
+	if hull_damage >= DESTROY_DAMAGE_THRESHOLD:
+		return {
+			"precision_pts": 0.0,
+			"fuel_pts": 0.0,
+			"time_pts": 0.0,
+			"damage_penalty": 0.0,
+			"raw": 0.0,
+			"final_score": 0,
+		}
+	var half_pad: float = maxf(1e-6, pad_width * 0.5)
+	var precision_pts: float = MAX_PRECISION_PTS * clampf(1.0 - absf(dx_to_pad) / half_pad, 0.0, 1.0)
+	var fuel_ratio: float = clampf(fuel / maxf(1e-6, initial_fuel), 0.0, 1.0)
+	var fuel_pts: float = MAX_FUEL_PTS * fuel_ratio
+	var time_pts: float = MAX_TIME_PTS * clampf(1.0 - (float(tick) / TIME_BONUS_HORIZON_TICKS), 0.0, 1.0)
+	var damage_penalty: float = hull_damage * DAMAGE_SCORE_PENALTY_FACTOR
+	var raw: float = precision_pts + fuel_pts + time_pts - damage_penalty
+	var final_score: int = int(round(clampf(raw, MIN_SURVIVAL_SCORE, MAX_SCORE)))
+	return {
+		"precision_pts": precision_pts,
+		"fuel_pts": fuel_pts,
+		"time_pts": time_pts,
+		"damage_penalty": damage_penalty,
+		"raw": raw,
+		"final_score": final_score,
+	}
+
+
 static func compute_composite_score(
 	dx_to_pad: float,
 	pad_width: float,
@@ -169,12 +204,4 @@ static func compute_composite_score(
 	tick: int,
 	hull_damage: float
 ) -> int:
-	if hull_damage >= DESTROY_DAMAGE_THRESHOLD:
-		return 0
-	var half_pad: float = maxf(1e-6, pad_width * 0.5)
-	var precision_pts: float = MAX_PRECISION_PTS * clampf(1.0 - absf(dx_to_pad) / half_pad, 0.0, 1.0)
-	var fuel_ratio: float = clampf(fuel / maxf(1e-6, initial_fuel), 0.0, 1.0)
-	var fuel_pts: float = MAX_FUEL_PTS * fuel_ratio
-	var time_pts: float = MAX_TIME_PTS * clampf(1.0 - (float(tick) / TIME_BONUS_HORIZON_TICKS), 0.0, 1.0)
-	var raw: float = precision_pts + fuel_pts + time_pts - (hull_damage * DAMAGE_SCORE_PENALTY_FACTOR)
-	return int(round(clampf(raw, MIN_SURVIVAL_SCORE, MAX_SCORE)))
+	return int(compute_score_breakdown(dx_to_pad, pad_width, fuel, initial_fuel, tick, hull_damage)["final_score"])

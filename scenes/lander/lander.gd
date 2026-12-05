@@ -7,6 +7,10 @@ const SimState = preload("res://core/sim/simulation_state.gd")
 @onready var _ray_left: RayCast2D = $SensorRig/RayClearanceLeft
 @onready var _ray_right: RayCast2D = $SensorRig/RayClearanceRight
 @onready var _plume_up: Polygon2D = $Visuals/PlumeUp
+@onready var _plume_left: Polygon2D = $Visuals/PlumeLeft
+@onready var _plume_right: Polygon2D = $Visuals/PlumeRight
+@onready var _plume_cw: Polygon2D = $Visuals/PlumeCw
+@onready var _plume_ccw: Polygon2D = $Visuals/PlumeCcw
 
 var _step_force: Vector2 = Vector2.ZERO
 var _step_torque: float = 0.0
@@ -75,17 +79,17 @@ func reset_for_spawn(godot_pos: Vector2, godot_vel: Vector2, godot_rot: float) -
 	_reset_pos = godot_pos
 	_reset_vel = godot_vel
 	_reset_rot = godot_rot
-	if _plume_up != null:
-		_plume_up.visible = false
+	_hide_all_plumes()
 
 
 func set_step_forces(force_godot: Vector2, torque_godot: float, effective_cmd: Dictionary) -> void:
 	_step_force = force_godot
 	_step_torque = torque_godot
-	if _plume_up != null:
-		var up_throttle: float = float(effective_cmd.get("up", 0.0))
-		_plume_up.visible = up_throttle > 0.01
-		_plume_up.scale = Vector2(1.0, 0.35 + up_throttle * 0.9)
+	_update_plume(_plume_up, float(effective_cmd.get("up", 0.0)), true)
+	_update_plume(_plume_left, float(effective_cmd.get("left", 0.0)), false)
+	_update_plume(_plume_right, float(effective_cmd.get("right", 0.0)), false)
+	_update_plume(_plume_cw, float(effective_cmd.get("cw", 0.0)), false)
+	_update_plume(_plume_ccw, float(effective_cmd.get("ccw", 0.0)), false)
 
 
 func freeze_lander() -> void:
@@ -94,8 +98,22 @@ func freeze_lander() -> void:
 	linear_velocity = Vector2.ZERO
 	angular_velocity = 0.0
 	freeze = true
-	if _plume_up != null:
-		_plume_up.visible = false
+	_hide_all_plumes()
+
+
+func _hide_all_plumes() -> void:
+	for p in [_plume_up, _plume_left, _plume_right, _plume_cw, _plume_ccw]:
+		if p != null:
+			p.visible = false
+
+
+func _update_plume(plume: Polygon2D, throttle: float, vertical: bool) -> void:
+	if plume == null:
+		return
+	plume.visible = throttle > 0.01
+	if plume.visible:
+		var factor: float = 0.35 + throttle * 0.9
+		plume.scale = Vector2(1.0, factor) if vertical else Vector2(factor, 1.0)
 
 
 func consume_step_contacts() -> Array[Dictionary]:

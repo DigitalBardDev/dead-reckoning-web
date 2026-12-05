@@ -5,151 +5,475 @@ const WindModel = preload("res://core/sim/wind_model.gd")
 const LEVEL_ORDER: PackedStringArray = [
 	"calibration",
 	"crosswind",
-	"turbulence",
+	"takeoff_obstacle",
 ]
 
+const LEVEL_ALIASES: Dictionary = {
+	"easy": "calibration",
+	"medium": "crosswind",
+	"hard": "takeoff_obstacle",
+	"turbulence": "takeoff_obstacle",
+}
+
+const DEFAULT_SEEDS: Dictionary = {
+	"calibration": 1001,
+	"crosswind": 2025,
+	"takeoff_obstacle": 3037,
+}
+
+# Configured 1g reference scaling aligned with the 18,000 N main thruster (mass 1,000 kg).
+# Level 1 = 1g (3.72), Level 2 = 3g (11.16), Level 3 = 1.5g (5.58).
+const GRAVITY_1G: float = 3.72
 const MAX_TICKS: int = 7200
+const LANDER_HALF_WIDTH_REF: float = 16.0
+const LANDER_HALF_HEIGHT_REF: float = 18.0
+const CORRIDOR_MIN_X: float = -800.0
+const CORRIDOR_MAX_X: float = 800.0
+const CORRIDOR_MIN_Y: float = -120.0
+const CORRIDOR_MAX_Y: float = 700.0
 
 
-static func get_level(level_id: String) -> Dictionary:
-	match level_id:
-		"calibration":
-			return _level_1_calibration()
-		"crosswind":
-			return _level_2_crosswind()
-		"turbulence":
-			return _level_3_turbulence()
-		_:
-			return {}
+static func resolve_level_id(level_id: String) -> String:
+	if LEVEL_ORDER.has(level_id):
+		return level_id
+	if LEVEL_ALIASES.has(level_id):
+		return str(LEVEL_ALIASES[level_id])
+	return ""
 
 
 static func has_level(level_id: String) -> bool:
-	return LEVEL_ORDER.has(level_id)
+	return not resolve_level_id(level_id).is_empty()
 
 
 static func get_all_level_ids() -> PackedStringArray:
 	return LEVEL_ORDER
 
 
-# Coordinates below are in aerospace (+Y up) space with pad flush at y = 0.0.
-static func _level_1_calibration() -> Dictionary:
+static func get_default_seed(level_id: String) -> int:
+	var canonical: String = resolve_level_id(level_id)
+	return int(DEFAULT_SEEDS.get(canonical, 1001))
+
+
+static func get_level(level_id: String, run_seed: int = -1) -> Dictionary:
+	var canonical: String = resolve_level_id(level_id)
+	if canonical.is_empty():
+		return {}
+
+	var effective_seed: int = get_default_seed(canonical) if run_seed < 0 else run_seed
+	var layout_rng := RandomNumberGenerator.new()
+	layout_rng.seed = WindModel.derive_stream_seed(canonical, effective_seed, "layout")
+
+	match canonical:
+		"calibration":
+			return _build_level_1(effective_seed, layout_rng)
+		"crosswind":
+			return _build_level_2(effective_seed, layout_rng)
+		"takeoff_obstacle":
+			return _build_level_3(effective_seed, layout_rng)
+		_:
+			return {}
+
+
+static func validate_level_invariants(level: Dictionary) -> Dictionary:
+	var errors: Array[String] = []
+	if level.is_empty():
+		return {"ok": false, "errors": ["Level dictionary is empty."]}
+
+	var corridor: Dictionary = level.get("corridor", {})
+	var min_x: float = float(corridor.get("min_x", 0.0))
+	var max_x: float = float(corridor.get("max_x", 0.0))
+	var min_y: float = float(corridor.get("min_y", 0.0))
+	var max_y: float = float(corridor.get("max_y", 0.0))
+	if max_x <= min_x or max_y <= min_y:
+		errors.append("Invalid corridor bounds.")
+
+	var pad_x: float = float(level.get("pad_x", 0.0))
+	var pad_y: float = float(level.get("pad_y", 0.0))
+	var pad_width: float = float(level.get("pad_width", 0.0))
+	var pad_left: float = pad_x - pad_width * 0.5
+	var pad_right: float = pad_x + pad_width * 0.5
+
+	if pad_width < (LANDER_HALF_WIDTH_REF * 2.0 + 60.0):
+		errors.append("Landing pad width %.1f is below minimum safe margin." % pad_width)
+	if pad_left < min_x + 100.0 or pad_right > max_x - 100.0:
+		errors.append("Landing pad [%.1f, %.1f] violates corridor horizontal margin." % [pad_left, pad_right])
+	if pad_y < min_y + 40.0 or pad_y > max_y - 220.0:
+		errors.append("Landing pad elevation %.1f violates vertical margin." % pad_y)
+
+	var spawn: Vector2 = level.get("spawn_pos", Vector2.ZERO)
+	if spawn.x <= min_x + 40.0 or spawn.x >= max_x - 40.0 or spawn.y <= min_y + 10.0 or spawn.y >= max_y - 40.0:
+		errors.append("Spawn position %s is outside safe corridor bounds." % str(spawn))
+
+	# Verify terrain chains are strictly left-to-right monotonic and flush at pad shoulders.
+	var terrain_segments: Array = level.get("terrain_segments", [])
+	if terrain_segments.is_empty():
+		errors.append("Level must define terrain_segments.")
+	for seg_idx in range(terrain_segments.size()):
+		var poly: PackedVector2Array = terrain_segments[seg_idx]
+		if poly.size() < 2:
+			errors.append("Terrain segment %d has fewer than 2 points." % seg_idx)
+			continue
+		for i in range(poly.size() - 1):
+			if poly[i + 1].x <= poly[i].x:
+				errors.append("Terrain segment %d is not strictly monotonic in X at index %d." % [seg_idx, i])
+				break
+
+	# Verify launch pad invariants when present (Level 3).
+	if bool(level.get("starts_on_launch_pad", false)):
+		var lp_x: float = float(level.get("launch_pad_x", 0.0))
+		var lp_y: float = float(level.get("launch_pad_y", 0.0))
+		var lp_w: float = float(level.get("launch_pad_width", 0.0))
+		if lp_w < (LANDER_HALF_WIDTH_REF * 2.0 + 60.0):
+			errors.append("Launch pad width %.1f is too narrow." % lp_w)
+		if absf(spawn.x - lp_x) > 1.0 or absf((spawn.y - LANDER_HALF_HEIGHT_REF) - lp_y) > 1.0:
+			errors.append("Launch-pad spawn must place lander feet flush on launch pad.")
+		var lp_right: float = lp_x + lp_w * 0.5
+		if lp_right >= pad_left - 180.0:
+			errors.append("Launch pad and target pad are too close.")
+
+	# Verify obstacles do not intersect pads and preserve a navigable corridor.
+	var obstacles: Array = level.get("obstacles", [])
+	for obs in obstacles:
+		var ox: float = float(obs["center_x"])
+		var oy: float = float(obs["center_y"])
+		var ow: float = float(obs["width"])
+		var oh: float = float(obs["height"])
+		var obs_l: float = ox - ow * 0.5
+		var obs_r: float = ox + ow * 0.5
+		var obs_b: float = oy - oh * 0.5
+		var obs_t: float = oy + oh * 0.5
+		if obs_r > pad_left - 60.0 and obs_l < pad_right + 60.0:
+			errors.append("Obstacle '%s' encroaches on landing pad clearance." % str(obs["id"]))
+		if bool(level.get("starts_on_launch_pad", false)):
+			var lp_l: float = float(level["launch_pad_x"]) - float(level["launch_pad_width"]) * 0.5
+			var lp_r: float = float(level["launch_pad_x"]) + float(level["launch_pad_width"]) * 0.5
+			if obs_r > lp_l - 60.0 and obs_l < lp_r + 60.0:
+				errors.append("Obstacle '%s' encroaches on launch pad clearance." % str(obs["id"]))
+		if obs_b >= obs_t or obs_l >= obs_r:
+			errors.append("Obstacle '%s' has non-positive dimensions." % str(obs["id"]))
+
+	if not obstacles.is_empty():
+		var meta: Dictionary = level.get("obstacle_meta", {})
+		var c_min_y: float = float(meta.get("corridor_min_y", 0.0))
+		var c_max_y: float = float(meta.get("corridor_max_y", 0.0))
+		if (c_max_y - c_min_y) < 130.0:
+			errors.append("Obstacle navigable vertical corridor %.1f is below 130.0 minimum." % (c_max_y - c_min_y))
+		if c_max_y > max_y - 20.0:
+			errors.append("Obstacle navigable corridor exceeds corridor ceiling.")
+
+	return {
+		"ok": errors.is_empty(),
+		"errors": errors,
+	}
+
+
+# Level 1 (Easy): 1g gravity, 0 wind, pronounced elevation-change side-scrolling terrain, clear pad.
+static func _build_level_1(run_seed: int, rng: RandomNumberGenerator) -> Dictionary:
+	var pad_width: float = snappedf(rng.randf_range(150.0, 175.0), 1.0)
+	var pad_x: float = snappedf(rng.randf_range(220.0, 420.0), 1.0)
+	var pad_y: float = snappedf(rng.randf_range(0.0, 55.0), 1.0)
+	var pad_left: float = pad_x - pad_width * 0.5
+	var pad_right: float = pad_x + pad_width * 0.5
+
+	var spawn_x: float = snappedf(rng.randf_range(-460.0, -340.0), 1.0)
+	var spawn_y: float = snappedf(rng.randf_range(340.0, 400.0), 1.0)
+
+	# Build side-scrolling terrain with pronounced hills, ridge peaks, and valleys between spawn and pad.
+	var shoulder_left: float = pad_left - 35.0
+	var shoulder_right: float = pad_right + 35.0
+	var ridge_1_y: float = snappedf(rng.randf_range(160.0, 225.0), 1.0)
+	var valley_y: float = snappedf(rng.randf_range(15.0, 60.0), 1.0)
+	var ridge_2_y: float = snappedf(rng.randf_range(145.0, 210.0), 1.0)
+	var start_shelf_y: float = snappedf(rng.randf_range(80.0, 145.0), 1.0)
+	var right_wall_mid_y: float = snappedf(rng.randf_range(120.0, 200.0), 1.0)
+
+	var span_start: float = spawn_x + 40.0
+	var span_end: float = shoulder_left - 30.0
+	var x1: float = snappedf(lerpf(span_start, span_end, 0.25), 1.0)
+	var x2: float = snappedf(lerpf(span_start, span_end, 0.52), 1.0)
+	var x3: float = snappedf(lerpf(span_start, span_end, 0.78), 1.0)
+
+	var terrain_left := PackedVector2Array([
+		Vector2(-840.0, 320.0),
+		Vector2(-620.0, 210.0),
+		Vector2(spawn_x - 30.0, start_shelf_y),
+		Vector2(x1, ridge_1_y),
+		Vector2(x2, valley_y),
+		Vector2(x3, ridge_2_y),
+		Vector2(shoulder_left, pad_y),
+		Vector2(pad_left, pad_y),
+	])
+	var terrain_right := PackedVector2Array([
+		Vector2(pad_right, pad_y),
+		Vector2(shoulder_right, pad_y),
+		Vector2(minf(720.0, shoulder_right + 160.0), right_wall_mid_y),
+		Vector2(840.0, 310.0),
+	])
+
+	var elev_span: float = maxf(ridge_1_y, ridge_2_y) - minf(valley_y, pad_y)
 	return {
 		"level_id": "calibration",
 		"level_number": 1,
-		"display_name": "Level 1 — Calibration",
+		"difficulty": "easy",
+		"display_name": "Level 1 — Easy (1g Elevation)",
 		"scene_path": "res://scenes/levels/level_1_calibration.tscn",
-		"gravity": 3.72,
+		"seed": run_seed,
+		"gravity_g": 1.0,
+		"gravity": GRAVITY_1G,
 		"wind_mode": WindModel.MODE_CALM,
-		"pad_x": 0.0,
-		"pad_y": 0.0,
-		"pad_width": 160.0,
+		"wind_zone": "none",
+		"wind_zone_center_x": 0.0,
+		"wind_zone_radius": 0.0,
+		"starts_on_launch_pad": false,
+		"launch_pad_x": 0.0,
+		"launch_pad_y": 0.0,
+		"launch_pad_width": 0.0,
+		"pad_x": pad_x,
+		"pad_y": pad_y,
+		"pad_width": pad_width,
 		"safe_vx": 3.0,
 		"safe_vy": 5.0,
 		"safe_angle": 8.0,
-		"spawn_pos": Vector2(-60.0, 320.0),
+		"spawn_pos": Vector2(spawn_x, spawn_y),
 		"spawn_vel": Vector2(0.0, 0.0),
 		"spawn_angle_deg": 0.0,
+		"elevation_span": elev_span,
 		"corridor": {
-			"min_x": -600.0,
-			"max_x": 600.0,
-			"min_y": -120.0,
-			"max_y": 650.0,
+			"min_x": CORRIDOR_MIN_X,
+			"max_x": CORRIDOR_MAX_X,
+			"min_y": CORRIDOR_MIN_Y,
+			"max_y": CORRIDOR_MAX_Y,
 		},
 		"max_ticks": MAX_TICKS,
-		"terrain_left": PackedVector2Array([
-			Vector2(-640.0, 260.0),
-			Vector2(-480.0, 140.0),
-			Vector2(-320.0, 50.0),
-			Vector2(-160.0, 0.0),
-			Vector2(-80.0, 0.0),
-		]),
-		"terrain_right": PackedVector2Array([
-			Vector2(80.0, 0.0),
-			Vector2(160.0, 0.0),
-			Vector2(320.0, 55.0),
-			Vector2(480.0, 150.0),
-			Vector2(640.0, 260.0),
-		]),
+		"terrain_left": terrain_left,
+		"terrain_right": terrain_right,
+		"terrain_segments": [terrain_left, terrain_right],
+		"obstacles": [],
+		"obstacle_meta": {},
 	}
 
 
-static func _level_2_crosswind() -> Dictionary:
+# Level 2 (Medium): 3g gravity, steady crosswind breeze, seed-varied terrain and pad placement.
+static func _build_level_2(run_seed: int, rng: RandomNumberGenerator) -> Dictionary:
+	var pad_width: float = snappedf(rng.randf_range(120.0, 140.0), 1.0)
+	var pad_x: float = snappedf(rng.randf_range(-160.0, 300.0), 1.0)
+	var pad_y: float = snappedf(rng.randf_range(0.0, 65.0), 1.0)
+	var pad_left: float = pad_x - pad_width * 0.5
+	var pad_right: float = pad_x + pad_width * 0.5
+
+	var offset_sign: float = -1.0 if pad_x >= 40.0 else 1.0
+	var horiz_offset: float = snappedf(rng.randf_range(150.0, 250.0), 1.0)
+	var spawn_x: float = clampf(pad_x + offset_sign * horiz_offset, -480.0, 480.0)
+	var spawn_y: float = snappedf(pad_y + rng.randf_range(280.0, 340.0), 1.0)
+
+	var shoulder_left: float = pad_left - 32.0
+	var shoulder_right: float = pad_right + 32.0
+	var left_hill_y: float = snappedf(pad_y + rng.randf_range(55.0, 130.0), 1.0)
+	var left_far_y: float = snappedf(pad_y + rng.randf_range(150.0, 230.0), 1.0)
+	var right_hill_y: float = snappedf(pad_y + rng.randf_range(55.0, 130.0), 1.0)
+	var right_far_y: float = snappedf(pad_y + rng.randf_range(150.0, 230.0), 1.0)
+
+	var lx1: float = snappedf(lerpf(-840.0, shoulder_left, 0.38), 1.0)
+	var lx2: float = snappedf(lerpf(-840.0, shoulder_left, 0.72), 1.0)
+	var rx1: float = snappedf(lerpf(shoulder_right, 840.0, 0.28), 1.0)
+	var rx2: float = snappedf(lerpf(shoulder_right, 840.0, 0.62), 1.0)
+
+	var terrain_left := PackedVector2Array([
+		Vector2(-840.0, 330.0),
+		Vector2(lx1, left_far_y),
+		Vector2(lx2, left_hill_y),
+		Vector2(shoulder_left, pad_y),
+		Vector2(pad_left, pad_y),
+	])
+	var terrain_right := PackedVector2Array([
+		Vector2(pad_right, pad_y),
+		Vector2(shoulder_right, pad_y),
+		Vector2(rx1, right_hill_y),
+		Vector2(rx2, right_far_y),
+		Vector2(840.0, 330.0),
+	])
+
 	return {
 		"level_id": "crosswind",
 		"level_number": 2,
-		"display_name": "Level 2 — Crosswind",
+		"difficulty": "medium",
+		"display_name": "Level 2 — Medium (3g Crosswind)",
 		"scene_path": "res://scenes/levels/level_2_crosswind.tscn",
-		"gravity": 3.72,
+		"seed": run_seed,
+		"gravity_g": 3.0,
+		"gravity": 3.0 * GRAVITY_1G,
 		"wind_mode": WindModel.MODE_STEADY,
-		"pad_x": 40.0,
-		"pad_y": 0.0,
-		"pad_width": 130.0,
+		"wind_zone": "global",
+		"wind_zone_center_x": 0.0,
+		"wind_zone_radius": 0.0,
+		"starts_on_launch_pad": false,
+		"launch_pad_x": 0.0,
+		"launch_pad_y": 0.0,
+		"launch_pad_width": 0.0,
+		"pad_x": pad_x,
+		"pad_y": pad_y,
+		"pad_width": pad_width,
 		"safe_vx": 2.5,
 		"safe_vy": 4.5,
 		"safe_angle": 10.0,
-		"spawn_pos": Vector2(-120.0, 350.0),
+		"spawn_pos": Vector2(spawn_x, spawn_y),
 		"spawn_vel": Vector2(0.0, 0.0),
 		"spawn_angle_deg": 0.0,
+		"elevation_span": maxf(left_far_y, right_far_y) - pad_y,
 		"corridor": {
-			"min_x": -600.0,
-			"max_x": 600.0,
-			"min_y": -120.0,
-			"max_y": 650.0,
+			"min_x": CORRIDOR_MIN_X,
+			"max_x": CORRIDOR_MAX_X,
+			"min_y": CORRIDOR_MIN_Y,
+			"max_y": CORRIDOR_MAX_Y,
 		},
 		"max_ticks": MAX_TICKS,
-		"terrain_left": PackedVector2Array([
-			Vector2(-640.0, 300.0),
-			Vector2(-460.0, 180.0),
-			Vector2(-260.0, 75.0),
-			Vector2(-110.0, 0.0),
-			Vector2(-25.0, 0.0),
-		]),
-		"terrain_right": PackedVector2Array([
-			Vector2(105.0, 0.0),
-			Vector2(190.0, 0.0),
-			Vector2(340.0, 90.0),
-			Vector2(500.0, 200.0),
-			Vector2(640.0, 310.0),
-		]),
+		"terrain_left": terrain_left,
+		"terrain_right": terrain_right,
+		"terrain_segments": [terrain_left, terrain_right],
+		"obstacles": [],
+		"obstacle_meta": {},
 	}
 
 
-static func _level_3_turbulence() -> Dictionary:
+# Level 3 (Hard): Takeoff from launch pad, climb, maneuver past/through obstacle, land on target pad,
+# with strong wind localized near either the takeoff pad or the landing pad (seed-determined).
+static func _build_level_3(run_seed: int, rng: RandomNumberGenerator) -> Dictionary:
+	var launch_pad_width: float = 120.0
+	var launch_pad_x: float = snappedf(rng.randf_range(-500.0, -400.0), 1.0)
+	var launch_pad_y: float = snappedf(rng.randf_range(0.0, 45.0), 1.0)
+	var lp_left: float = launch_pad_x - launch_pad_width * 0.5
+	var lp_right: float = launch_pad_x + launch_pad_width * 0.5
+
+	var pad_width: float = snappedf(rng.randf_range(108.0, 126.0), 1.0)
+	var pad_x: float = snappedf(rng.randf_range(380.0, 490.0), 1.0)
+	var pad_y: float = snappedf(launch_pad_y + rng.randf_range(40.0, 105.0), 1.0)
+	var pad_left: float = pad_x - pad_width * 0.5
+	var pad_right: float = pad_x + pad_width * 0.5
+
+	# Localized strong wind near either takeoff pad or landing pad (chosen by layout RNG).
+	var wind_zone: String = "takeoff" if rng.randi_range(0, 1) == 0 else "landing"
+	var wind_zone_center_x: float = launch_pad_x if wind_zone == "takeoff" else pad_x
+	var wind_zone_radius: float = snappedf(rng.randf_range(190.0, 240.0), 1.0)
+
+	# Mid-course obstacle (either gate to fly through or spire to climb over).
+	var obs_x: float = snappedf(lerpf(lp_right + 120.0, pad_left - 120.0, rng.randf_range(0.35, 0.65)), 1.0)
+	var obs_kind: String = "gate" if rng.randi_range(0, 1) == 0 else "spire"
+	var obs_width: float = snappedf(rng.randf_range(48.0, 68.0), 1.0)
+
+	var mid_ground_y: float = snappedf(minf(launch_pad_y, pad_y) + rng.randf_range(15.0, 55.0), 1.0)
+	var obstacles: Array[Dictionary] = []
+	var corridor_min_y: float = 0.0
+	var corridor_max_y: float = 0.0
+	var target_pass_y: float = 0.0
+
+	if obs_kind == "gate":
+		var gap_bottom_y: float = snappedf(maxf(launch_pad_y, pad_y) + rng.randf_range(120.0, 175.0), 1.0)
+		var gap_height: float = snappedf(rng.randf_range(160.0, 195.0), 1.0)
+		var gap_top_y: float = gap_bottom_y + gap_height
+		var upper_top_y: float = minf(CORRIDOR_MAX_Y - 30.0, gap_top_y + 180.0)
+
+		var lower_h: float = gap_bottom_y - mid_ground_y
+		var upper_h: float = upper_top_y - gap_top_y
+		obstacles.append({
+			"id": "gate_lower",
+			"center_x": obs_x,
+			"center_y": mid_ground_y + lower_h * 0.5,
+			"width": obs_width,
+			"height": lower_h,
+		})
+		obstacles.append({
+			"id": "gate_upper",
+			"center_x": obs_x,
+			"center_y": gap_top_y + upper_h * 0.5,
+			"width": obs_width,
+			"height": upper_h,
+		})
+		corridor_min_y = gap_bottom_y
+		corridor_max_y = gap_top_y
+		target_pass_y = gap_bottom_y + gap_height * 0.5
+	else:
+		var spire_top_y: float = snappedf(maxf(launch_pad_y, pad_y) + rng.randf_range(185.0, 250.0), 1.0)
+		var spire_h: float = spire_top_y - mid_ground_y
+		obstacles.append({
+			"id": "spire_tower",
+			"center_x": obs_x,
+			"center_y": mid_ground_y + spire_h * 0.5,
+			"width": obs_width,
+			"height": spire_h,
+		})
+		corridor_min_y = spire_top_y
+		corridor_max_y = CORRIDOR_MAX_Y - 40.0
+		target_pass_y = spire_top_y + 95.0
+
+	var terrain_left := PackedVector2Array([
+		Vector2(-840.0, 320.0),
+		Vector2(lp_left - 90.0, launch_pad_y + 70.0),
+		Vector2(lp_left - 28.0, launch_pad_y),
+		Vector2(lp_left, launch_pad_y),
+	])
+	var terrain_mid := PackedVector2Array([
+		Vector2(lp_right, launch_pad_y),
+		Vector2(lp_right + 30.0, launch_pad_y),
+		Vector2(obs_x - obs_width, mid_ground_y),
+		Vector2(obs_x + obs_width, mid_ground_y),
+		Vector2(pad_left - 30.0, pad_y),
+		Vector2(pad_left, pad_y),
+	])
+	var terrain_right := PackedVector2Array([
+		Vector2(pad_right, pad_y),
+		Vector2(pad_right + 32.0, pad_y),
+		Vector2(minf(740.0, pad_right + 160.0), pad_y + 135.0),
+		Vector2(840.0, 340.0),
+	])
+
+	# Lander rests directly on the launch pad at tick 0.
+	var spawn_pos := Vector2(launch_pad_x, launch_pad_y + LANDER_HALF_HEIGHT_REF)
+
 	return {
-		"level_id": "turbulence",
+		"level_id": "takeoff_obstacle",
 		"level_number": 3,
-		"display_name": "Level 3 — Turbulence / Shear",
-		"scene_path": "res://scenes/levels/level_3_turbulence.tscn",
-		"gravity": 5.5,
-		"wind_mode": WindModel.MODE_TURBULENCE,
-		"pad_x": 80.0,
-		"pad_y": 0.0,
-		"pad_width": 110.0,
+		"difficulty": "hard",
+		"display_name": "Level 3 — Hard (Takeoff & Obstacle)",
+		"scene_path": "res://scenes/levels/level_3_takeoff_obstacle.tscn",
+		"seed": run_seed,
+		"gravity_g": 1.5,
+		"gravity": 1.5 * GRAVITY_1G,
+		"wind_mode": WindModel.MODE_LOCALIZED,
+		"wind_zone": wind_zone,
+		"wind_zone_center_x": wind_zone_center_x,
+		"wind_zone_radius": wind_zone_radius,
+		"starts_on_launch_pad": true,
+		"launch_pad_x": launch_pad_x,
+		"launch_pad_y": launch_pad_y,
+		"launch_pad_width": launch_pad_width,
+		"pad_x": pad_x,
+		"pad_y": pad_y,
+		"pad_width": pad_width,
 		"safe_vx": 2.2,
 		"safe_vy": 4.0,
 		"safe_angle": 10.0,
-		"spawn_pos": Vector2(-150.0, 380.0),
+		"spawn_pos": spawn_pos,
 		"spawn_vel": Vector2(0.0, 0.0),
 		"spawn_angle_deg": 0.0,
+		"elevation_span": (corridor_max_y - launch_pad_y),
 		"corridor": {
-			"min_x": -600.0,
-			"max_x": 600.0,
-			"min_y": -120.0,
-			"max_y": 650.0,
+			"min_x": CORRIDOR_MIN_X,
+			"max_x": CORRIDOR_MAX_X,
+			"min_y": CORRIDOR_MIN_Y,
+			"max_y": CORRIDOR_MAX_Y,
 		},
 		"max_ticks": MAX_TICKS,
-		"terrain_left": PackedVector2Array([
-			Vector2(-640.0, 340.0),
-			Vector2(-440.0, 220.0),
-			Vector2(-240.0, 110.0),
-			Vector2(-60.0, 20.0),
-			Vector2(25.0, 0.0),
-		]),
-		"terrain_right": PackedVector2Array([
-			Vector2(135.0, 0.0),
-			Vector2(220.0, 25.0),
-			Vector2(360.0, 130.0),
-			Vector2(500.0, 240.0),
-			Vector2(640.0, 350.0),
-		]),
+		"terrain_left": terrain_left,
+		"terrain_mid": terrain_mid,
+		"terrain_right": terrain_right,
+		"terrain_segments": [terrain_left, terrain_mid, terrain_right],
+		"obstacles": obstacles,
+		"obstacle_meta": {
+			"kind": obs_kind,
+			"x": obs_x,
+			"width": obs_width,
+			"corridor_min_y": corridor_min_y,
+			"corridor_max_y": corridor_max_y,
+			"target_pass_y": target_pass_y,
+		},
 	}

@@ -456,6 +456,8 @@ func _on_toggle_pane_pressed() -> void:
 func _on_level_selected(index: int) -> void:
 	if index >= 0 and index < _level_ids.size():
 		_current_level_id = _level_ids[index]
+		_current_seed = LevelDefinitions.get_default_seed(_current_level_id)
+		_seed_spin.set_value_no_signal(_current_seed)
 		_preview_current_selection()
 
 
@@ -562,6 +564,8 @@ func _on_next_level_pressed() -> void:
 	if idx >= 0 and idx + 1 < _level_ids.size():
 		_level_select.select(idx + 1)
 		_current_level_id = _level_ids[idx + 1]
+		_current_seed = LevelDefinitions.get_default_seed(_current_level_id)
+		_seed_spin.set_value_no_signal(_current_seed)
 	_summary_modal.visible = false
 	_preview_current_selection()
 

@@ -160,23 +160,56 @@ static func sample_terrain_height_at(x: float, level: Dictionary) -> float:
 	if x >= pad_x - half_pad and x <= pad_x + half_pad:
 		return pad_y
 
-	var poly: PackedVector2Array = level["terrain_left"] if x < pad_x else level["terrain_right"]
-	if poly.is_empty():
-		return pad_y
-	if x <= poly[0].x:
-		return poly[0].y
-	if x >= poly[poly.size() - 1].x:
-		return poly[poly.size() - 1].y
-	for i in range(poly.size() - 1):
-		var a: Vector2 = poly[i]
-		var b: Vector2 = poly[i + 1]
-		if x >= a.x and x <= b.x:
-			var span: float = b.x - a.x
-			if absf(span) < 1e-6:
-				return a.y
-			var t: float = (x - a.x) / span
-			return lerpf(a.y, b.y, t)
+	if bool(level.get("starts_on_launch_pad", false)):
+		var lp_x: float = float(level["launch_pad_x"])
+		var lp_y: float = float(level["launch_pad_y"])
+		var lp_half: float = float(level["launch_pad_width"]) * 0.5
+		if x >= lp_x - lp_half and x <= lp_x + lp_half:
+			return lp_y
+
+	var segments: Array = level.get("terrain_segments", [])
+	for seg in segments:
+		var poly: PackedVector2Array = seg
+		if poly.size() < 2:
+			continue
+		if x < poly[0].x or x > poly[poly.size() - 1].x:
+			continue
+		for i in range(poly.size() - 1):
+			var a: Vector2 = poly[i]
+			var b: Vector2 = poly[i + 1]
+			if x >= a.x and x <= b.x:
+				var span: float = b.x - a.x
+				if absf(span) < 1e-6:
+					return a.y
+				return lerpf(a.y, b.y, (x - a.x) / span)
+
 	return pad_y
+
+
+static func check_obstacle_overlap(aero_pos: Vector2, level: Dictionary) -> Dictionary:
+	var obstacles: Array = level.get("obstacles", [])
+	var l_min_x: float = aero_pos.x - LANDER_HALF_WIDTH
+	var l_max_x: float = aero_pos.x + LANDER_HALF_WIDTH
+	var l_min_y: float = aero_pos.y - LANDER_HALF_HEIGHT
+	var l_max_y: float = aero_pos.y + LANDER_HALF_HEIGHT
+
+	for obs in obstacles:
+		var ox: float = float(obs["center_x"])
+		var oy: float = float(obs["center_y"])
+		var hw: float = float(obs["width"]) * 0.5
+		var hh: float = float(obs["height"]) * 0.5
+		var o_min_x: float = ox - hw
+		var o_max_x: float = ox + hw
+		var o_min_y: float = oy - hh
+		var o_max_y: float = oy + hh
+		if l_max_x > o_min_x and l_min_x < o_max_x and l_max_y > o_min_y and l_min_y < o_max_y:
+			return {
+				"hit": true,
+				"obstacle": obs,
+				"pen_x": minf(l_max_x - o_min_x, o_max_x - l_min_x),
+				"pen_y": minf(l_max_y - o_min_y, o_max_y - l_min_y),
+			}
+	return {"hit": false}
 
 
 static func raycast_terrain_aero(origin_aero: Vector2, dir_aero: Vector2, level: Dictionary) -> float:
@@ -194,12 +227,36 @@ static func raycast_terrain_aero(origin_aero: Vector2, dir_aero: Vector2, level:
 	if pad_hit >= 0.0 and pad_hit < best_dist:
 		best_dist = pad_hit
 
-	for key in ["terrain_left", "terrain_right"]:
-		var poly: PackedVector2Array = level[key]
+	if bool(level.get("starts_on_launch_pad", false)):
+		var lp_x: float = float(level["launch_pad_x"])
+		var lp_y: float = float(level["launch_pad_y"])
+		var lp_half: float = float(level["launch_pad_width"]) * 0.5
+		var lp_hit: float = _ray_segment_dist(
+			origin_aero,
+			dir_aero,
+			Vector2(lp_x - lp_half, lp_y),
+			Vector2(lp_x + lp_half, lp_y)
+		)
+		if lp_hit >= 0.0 and lp_hit < best_dist:
+			best_dist = lp_hit
+
+	var segments: Array = level.get("terrain_segments", [])
+	for seg in segments:
+		var poly: PackedVector2Array = seg
 		for i in range(poly.size() - 1):
 			var d: float = _ray_segment_dist(origin_aero, dir_aero, poly[i], poly[i + 1])
 			if d >= 0.0 and d < best_dist:
 				best_dist = d
+
+	var obstacles: Array = level.get("obstacles", [])
+	for obs in obstacles:
+		var ox: float = float(obs["center_x"])
+		var oy: float = float(obs["center_y"])
+		var hw: float = float(obs["width"]) * 0.5
+		var hh: float = float(obs["height"]) * 0.5
+		var d_obs: float = _ray_aabb_dist(origin_aero, dir_aero, ox - hw, oy - hh, ox + hw, oy + hh)
+		if d_obs >= 0.0 and d_obs < best_dist:
+			best_dist = d_obs
 
 	return best_dist
 
@@ -218,9 +275,46 @@ static func _ray_segment_dist(origin: Vector2, dir: Vector2, a: Vector2, b: Vect
 	return -1.0
 
 
+static func _ray_aabb_dist(
+	origin: Vector2,
+	dir: Vector2,
+	min_x: float,
+	min_y: float,
+	max_x: float,
+	max_y: float
+) -> float:
+	var tmin: float = 0.0
+	var tmax: float = RAYCAST_MAX_RANGE
+	if absf(dir.x) < 1e-9:
+		if origin.x < min_x or origin.x > max_x:
+			return -1.0
+	else:
+		var inv_x: float = 1.0 / dir.x
+		var tx1: float = (min_x - origin.x) * inv_x
+		var tx2: float = (max_x - origin.x) * inv_x
+		tmin = maxf(tmin, minf(tx1, tx2))
+		tmax = minf(tmax, maxf(tx1, tx2))
+
+	if absf(dir.y) < 1e-9:
+		if origin.y < min_y or origin.y > max_y:
+			return -1.0
+	else:
+		var inv_y: float = 1.0 / dir.y
+		var ty1: float = (min_y - origin.y) * inv_y
+		var ty2: float = (max_y - origin.y) * inv_y
+		tmin = maxf(tmin, minf(ty1, ty2))
+		tmax = minf(tmax, maxf(ty1, ty2))
+
+	if tmax >= tmin and tmin >= 0.0:
+		return tmin
+	return -1.0
+
+
 # Deterministic headless simulator executing the exact core rules at 60 Hz.
 var level: Dictionary = {}
 var seed_value: int = 0
+var mode: String = "manual"
+var script_source: String = ""
 var wind_model = WindModel.new()
 var recorder = ThrusterCommand.Recorder.new()
 var vm = DslVm.new()
@@ -233,18 +327,23 @@ var fuel: float = INITIAL_FUEL
 var hull_damage: float = 0.0
 var tick: int = 0
 var status: String = Scoring.STATUS_RUNNING
+var liftoff_state: String = Scoring.LIFTOFF_NOT_REQUIRED
 var score: int = 0
 var last_off_pad_hit_tick: int = -1000
 var last_telemetry: Dictionary = {}
 
 
-func start(level_id: String, p_seed: int, script_source: String = "") -> Dictionary:
-	level = LevelDefinitions.get_level(level_id)
-	if level.is_empty():
+func start(level_id: String, p_seed: int = -1, p_script_source: String = "") -> Dictionary:
+	var canonical_id: String = LevelDefinitions.resolve_level_id(level_id)
+	if canonical_id.is_empty():
 		return {"ok": false, "error": "Unknown level_id '%s'." % level_id}
-	seed_value = p_seed
-	wind_model.configure(str(level["wind_mode"]), seed_value)
-	recorder.start(level_id, seed_value, "autopilot" if not script_source.is_empty() else "manual", script_source)
+	seed_value = LevelDefinitions.get_default_seed(canonical_id) if p_seed < 0 else p_seed
+	level = LevelDefinitions.get_level(canonical_id, seed_value)
+	mode = "autopilot" if not p_script_source.is_empty() else "manual"
+	script_source = p_script_source
+
+	wind_model.configure(str(level["wind_mode"]), seed_value, canonical_id, level)
+	recorder.start(canonical_id, seed_value, mode, script_source)
 
 	godot_pos = aero_to_godot_pos(level["spawn_pos"])
 	var spawn_vel_aero: Vector2 = level["spawn_vel"]
@@ -255,6 +354,7 @@ func start(level_id: String, p_seed: int, script_source: String = "") -> Diction
 	hull_damage = 0.0
 	tick = 0
 	status = Scoring.STATUS_RUNNING
+	liftoff_state = Scoring.initial_liftoff_state(level)
 	score = 0
 	last_off_pad_hit_tick = -1000
 
@@ -317,14 +417,72 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 	godot_ang_vel += ang_accel * FIXED_DT
 	godot_rot += godot_ang_vel * FIXED_DT
 
-	# Terrain / pad surface collision check at lander foot elevation.
 	var aero_pos: Vector2 = godot_to_aero_pos(godot_pos)
 	var aero_vel: Vector2 = godot_to_aero_vel(godot_vel)
 	var angle_deg: float = godot_rot_to_aero_angle_deg(godot_rot)
+
+	# Explicitly track liftoff clearance for launch-pad starts (Level 3).
+	liftoff_state = Scoring.update_liftoff_state(
+		liftoff_state,
+		aero_pos,
+		level,
+		LANDER_HALF_WIDTH,
+		LANDER_HALF_HEIGHT
+	)
+
+	# Obstacle collision check (always active, even prior to full liftoff clearance).
+	var obs_hit: Dictionary = check_obstacle_overlap(aero_pos, level)
+	if obs_hit["hit"]:
+		var obs: Dictionary = obs_hit["obstacle"]
+		var impact_speed: float = aero_vel.length()
+		var hit_res: Dictionary = Scoring.evaluate_off_pad_contact(
+			impact_speed,
+			hull_damage,
+			tick,
+			last_off_pad_hit_tick
+		)
+		hull_damage = float(hit_res["hull_damage"])
+		last_off_pad_hit_tick = int(hit_res["last_hit_tick"])
+		if hit_res["status"] == Scoring.STATUS_DESTROYED:
+			status = Scoring.STATUS_DESTROYED
+			score = 0
+			godot_vel = Vector2.ZERO
+			godot_ang_vel = 0.0
+			return status
+		# Push lander out along minimum penetration axis and bounce.
+		if float(obs_hit["pen_x"]) <= float(obs_hit["pen_y"]):
+			var sign_x: float = -1.0 if aero_pos.x < float(obs["center_x"]) else 1.0
+			godot_pos.x = float(obs["center_x"]) + sign_x * (float(obs["width"]) * 0.5 + LANDER_HALF_WIDTH)
+			godot_vel.x = sign_x * absf(godot_vel.x) * 0.35
+		else:
+			var sign_y: float = 1.0 if aero_pos.y >= float(obs["center_y"]) else -1.0
+			var new_aero_y: float = float(obs["center_y"]) + sign_y * (float(obs["height"]) * 0.5 + LANDER_HALF_HEIGHT)
+			godot_pos.y = -new_aero_y
+			godot_vel.y = -sign_y * absf(godot_vel.y) * 0.35
+		tick += 1
+		return status
+
+	# Terrain / pad / launch-pad surface contact check at lander foot elevation.
 	var surface_y: float = sample_terrain_height_at(aero_pos.x, level)
 	var foot_y: float = aero_pos.y - LANDER_HALF_HEIGHT
 
 	if foot_y <= surface_y:
+		var on_launch_pad_surface: bool = false
+		if bool(level.get("starts_on_launch_pad", false)):
+			var lp_x: float = float(level["launch_pad_x"])
+			var lp_half: float = float(level["launch_pad_width"]) * 0.5
+			on_launch_pad_surface = absf(aero_pos.x - lp_x) <= (lp_half + LANDER_HALF_WIDTH)
+
+		# Liftoff safeguard: suppress false LANDED or off-pad impact faults on launch pad before liftoff.
+		if liftoff_state == Scoring.LIFTOFF_ON_LAUNCH_PAD and on_launch_pad_surface:
+			godot_pos.y = -(surface_y + LANDER_HALF_HEIGHT)
+			if godot_vel.y > 0.0:
+				godot_vel.y = 0.0
+			godot_vel.x *= 0.85
+			godot_ang_vel *= 0.5
+			tick += 1
+			return status
+
 		var pad_x: float = float(level["pad_x"])
 		var half_pad: float = float(level["pad_width"]) * 0.5
 		var touches_pad: bool = absf(aero_pos.x - pad_x) <= (half_pad + LANDER_HALF_WIDTH)
@@ -336,7 +494,7 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 		)
 
 		godot_pos.y = -(surface_y + LANDER_HALF_HEIGHT)
-		if touches_pad and inside_footprint:
+		if touches_pad and inside_footprint and Scoring.is_touchdown_allowed(liftoff_state):
 			var td: Dictionary = Scoring.evaluate_pad_touchdown(
 				aero_pos.x,
 				aero_vel.x,
@@ -389,7 +547,7 @@ func _sample_telemetry() -> Dictionary:
 	var alt: float = raycast_terrain_aero(origin_foot, down_dir, level)
 	var clr_l: float = raycast_terrain_aero(aero_pos, left_dir, level)
 	var clr_r: float = raycast_terrain_aero(aero_pos, right_dir, level)
-	var wind_aero: Vector2 = wind_model.sample_wind(alt, float(tick) * FIXED_DT)
+	var wind_aero: Vector2 = wind_model.sample_wind(alt, float(tick) * FIXED_DT, aero_pos.x)
 
 	return build_telemetry(
 		godot_pos,
@@ -413,7 +571,10 @@ func get_summary() -> Dictionary:
 	var summary: Dictionary = {
 		"level_id": str(level.get("level_id", "")),
 		"seed": seed_value,
+		"mode": mode,
 		"status": status,
+		"liftoff_state": liftoff_state,
+		"wind_zone": str(level.get("wind_zone", "")),
 		"tick": tick,
 		"score": score,
 		"pos_x": aero_pos.x,
@@ -423,8 +584,29 @@ func get_summary() -> Dictionary:
 		"angle": godot_rot_to_aero_angle_deg(godot_rot),
 		"angular_vel": rad_to_deg(godot_ang_vel),
 		"fuel": fuel,
+		"fuel_remaining": fuel,
 		"hull_damage": hull_damage,
 		"command_count": recorder.input_log.size(),
 	}
-	summary["hash"] = compute_run_hash(summary)
+	var run_hash: String = compute_run_hash(summary)
+	summary["hash"] = run_hash
+	summary["run_hash"] = run_hash
 	return summary
+
+
+func build_verification_record() -> Dictionary:
+	var summary: Dictionary = get_summary()
+	var replay: Dictionary = recorder.export_replay()
+	return {
+		"level_id": str(summary["level_id"]),
+		"seed": int(summary["seed"]),
+		"mode": str(summary["mode"]),
+		"script": str(replay["script"]),
+		"input_log": replay["input_log"],
+		"status": str(summary["status"]),
+		"score": int(summary["score"]),
+		"tick": int(summary["tick"]),
+		"fuel_remaining": float(summary["fuel_remaining"]),
+		"hull_damage": float(summary["hull_damage"]),
+		"run_hash": str(summary["run_hash"]),
+	}

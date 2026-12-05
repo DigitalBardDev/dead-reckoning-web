@@ -161,9 +161,15 @@ func _integrate_forces(state: PhysicsDirectBodyState2D) -> void:
 		_pre_impact_velocity = _last_free_velocity
 		for i in range(contact_count):
 			var collider: Object = state.get_contact_collider_object(i)
-			var is_pad: bool = collider is Node and (collider as Node).is_in_group("landing_pad")
+			var is_node: bool = collider is Node
+			var col_node: Node = collider as Node if is_node else null
+			var is_pad: bool = col_node != null and col_node.is_in_group("landing_pad")
+			var is_launch_pad: bool = col_node != null and col_node.is_in_group("launch_pad")
+			var is_obstacle: bool = col_node != null and col_node.is_in_group("obstacle")
 			_step_contacts.append({
 				"is_pad": is_pad,
+				"is_launch_pad": is_launch_pad,
+				"is_obstacle": is_obstacle,
 				"position": state.get_contact_collider_position(i),
 				"normal": state.get_contact_local_normal(i),
 			})

@@ -5,6 +5,12 @@ const STATUS_LANDED: String = "LANDED"
 const STATUS_DESTROYED: String = "DESTROYED"
 const STATUS_ABORTED: String = "ABORTED"
 
+const LIFTOFF_NOT_REQUIRED: String = "NOT_REQUIRED"
+const LIFTOFF_ON_LAUNCH_PAD: String = "ON_LAUNCH_PAD"
+const LIFTOFF_CLEARED: String = "CLEARED"
+const LIFTOFF_CLEARANCE_HEIGHT: float = 24.0
+const LIFTOFF_CLEARANCE_HORIZ_MARGIN: float = 8.0
+
 const OFF_PAD_COOLDOWN_TICKS: int = 10
 const OFF_PAD_DAMAGE_FACTOR: float = 10.0
 const PAD_VX_DAMAGE_FACTOR: float = 12.0
@@ -19,6 +25,36 @@ const TIME_BONUS_HORIZON_TICKS: float = 3600.0
 const DAMAGE_SCORE_PENALTY_FACTOR: float = 3.0
 const MIN_SURVIVAL_SCORE: float = 100.0
 const MAX_SCORE: float = 1000.0
+
+
+static func initial_liftoff_state(level: Dictionary) -> String:
+	if bool(level.get("starts_on_launch_pad", false)):
+		return LIFTOFF_ON_LAUNCH_PAD
+	return LIFTOFF_NOT_REQUIRED
+
+
+static func is_touchdown_allowed(liftoff_state: String) -> bool:
+	return liftoff_state == LIFTOFF_NOT_REQUIRED or liftoff_state == LIFTOFF_CLEARED
+
+
+static func update_liftoff_state(
+	current_state: String,
+	aero_pos: Vector2,
+	level: Dictionary,
+	lander_half_width: float,
+	lander_half_height: float
+) -> String:
+	if current_state != LIFTOFF_ON_LAUNCH_PAD:
+		return current_state
+	var lp_x: float = float(level.get("launch_pad_x", 0.0))
+	var lp_y: float = float(level.get("launch_pad_y", 0.0))
+	var lp_w: float = float(level.get("launch_pad_width", 0.0))
+	var foot_y: float = aero_pos.y - lander_half_height
+	var cleared_vertical: bool = (foot_y - lp_y) >= LIFTOFF_CLEARANCE_HEIGHT
+	var cleared_horizontal: bool = absf(aero_pos.x - lp_x) > (lp_w * 0.5 + lander_half_width + LIFTOFF_CLEARANCE_HORIZ_MARGIN)
+	if cleared_vertical or cleared_horizontal:
+		return LIFTOFF_CLEARED
+	return LIFTOFF_ON_LAUNCH_PAD
 
 
 static func is_inside_pad_footprint(

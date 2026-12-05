@@ -69,6 +69,15 @@ static func is_inside_pad_footprint(
 	return absf(pos_x - pad_x) <= max_offset
 
 
+static func wrap_angle_deg(deg: float) -> float:
+	var wrapped: float = wrapf(deg, -180.0, 180.0)
+	if is_equal_approx(wrapped, -180.0) and deg > 0.0:
+		return 180.0
+	if absf(wrapped) < 1e-9:
+		return 0.0
+	return wrapped
+
+
 static func compute_touchdown_damage(
 	vx: float,
 	vy: float,
@@ -77,9 +86,10 @@ static func compute_touchdown_damage(
 	safe_vy: float,
 	safe_angle: float
 ) -> float:
+	var wrapped_angle: float = wrap_angle_deg(angle_deg)
 	var excess_vx: float = maxf(0.0, (absf(vx) - safe_vx) * PAD_VX_DAMAGE_FACTOR)
 	var excess_vy: float = maxf(0.0, (absf(vy) - safe_vy) * PAD_VY_DAMAGE_FACTOR)
-	var excess_ang: float = maxf(0.0, (absf(angle_deg) - safe_angle) * PAD_ANGLE_DAMAGE_FACTOR)
+	var excess_ang: float = maxf(0.0, (absf(wrapped_angle) - safe_angle) * PAD_ANGLE_DAMAGE_FACTOR)
 	return excess_vx + excess_vy + excess_ang
 
 

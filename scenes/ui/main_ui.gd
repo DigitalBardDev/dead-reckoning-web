@@ -7,6 +7,7 @@ const StarterTemplate = preload("res://core/sim/starter_template.gd")
 const WebBridgeScript = preload("res://core/sim/web_bridge.gd")
 const DslHighlighterScript = preload("res://scenes/ui/dsl_syntax_highlighter.gd")
 const GameCameraScript = preload("res://scenes/ui/game_camera.gd")
+const LevelBaseScript = preload("res://scenes/levels/level_base.gd")
 
 const CONSOLE_RING_CAPACITY: int = 64
 const ERROR_LINE_BG := Color(0.55, 0.14, 0.16, 0.55)
@@ -38,7 +39,10 @@ var _speed_2x_btn: Button
 var _speed_4x_btn: Button
 var _reset_btn: Button
 
+var _split: HSplitContainer
 var _left_pane: PanelContainer
+var _right_pane: Control
+var _sub_vp: SubViewport
 var _level_select: OptionButton
 var _seed_spin: SpinBox
 var _default_seed_btn: Button
@@ -49,6 +53,10 @@ var _console_output: TextEdit
 
 var _hud_label: Label
 var _manual_hint_label: Label
+var _pad_arrow_root: Node2D
+var _pad_arrow_shape: Polygon2D
+var _pad_arrow_label: Label
+var _last_pad_indicator: Dictionary = {"visible": false, "position": Vector2.ZERO, "rotation": 0.0, "distance": 0.0}
 
 var _summary_modal: PanelContainer
 var _summary_status_label: Label
@@ -92,6 +100,52 @@ func get_web_bridge():
 
 func get_simulation_controller() -> Node2D:
 	return _sim_controller
+
+
+func get_camera() -> Camera2D:
+	return _camera
+
+
+func is_editor_open() -> bool:
+	return _left_pane != null and _left_pane.visible
+
+
+func set_editor_open(open: bool) -> void:
+	if _left_pane == null:
+		return
+	_left_pane.visible = open
+	if _toggle_pane_btn != null:
+		_toggle_pane_btn.text = "◀ Editor" if open else "▶ Editor"
+	_on_playfield_layout_changed()
+
+
+func get_unobstructed_viewport_size() -> Vector2:
+	if _right_pane != null and _right_pane.size.x >= 64.0 and _right_pane.size.y >= 64.0:
+		return _right_pane.size
+	var total_w: float = size.x if size.x >= 200.0 else float(ProjectSettings.get_setting("display/window/size/viewport_width", 1152))
+	var total_h: float = size.y if size.y >= 200.0 else float(ProjectSettings.get_setting("display/window/size/viewport_height", 648))
+	var editor_w: float = 0.0
+	if _left_pane != null and _left_pane.visible:
+		var split_w: float = float(_split.split_offset) if (_split != null and _split.split_offset > 0) else 440.0
+		editor_w = maxf(_left_pane.custom_minimum_size.x, split_w)
+	var top_h: float = 40.0
+	return Vector2(maxf(200.0, total_w - editor_w), maxf(200.0, total_h - top_h))
+
+
+func get_pad_indicator_state() -> Dictionary:
+	return _last_pad_indicator.duplicate()
+
+
+func reframe_level_for_viewport(viewport_size: Vector2 = Vector2.ZERO) -> Dictionary:
+	var vp: Vector2 = viewport_size if (viewport_size.x >= 64.0 and viewport_size.y >= 64.0) else get_unobstructed_viewport_size()
+	var bounds: Rect2 = LevelBaseScript.compute_framing_bounds(_sim_controller.get_level_config())
+	var fit: Dictionary = _camera.frame_level_bounds(bounds, vp, true)
+	_update_pad_arrow(vp)
+	return fit
+
+
+func _process(_delta: float) -> void:
+	_update_pad_arrow()
 
 
 func get_code_text() -> String:
@@ -164,17 +218,17 @@ func _build_ui() -> void:
 	top_bar.add_child(_reset_btn)
 
 	# Main Split-Pane Layout
-	var split := HSplitContainer.new()
-	split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	split.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	split.split_offset = 440
-	outer_vbox.add_child(split)
+	_split = HSplitContainer.new()
+	_split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_split.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_split.split_offset = 440
+	outer_vbox.add_child(_split)
 
 	# Left Pane (Collapsible Code & Controls)
 	_left_pane = PanelContainer.new()
 	_left_pane.custom_minimum_size = Vector2(360.0, 0.0)
 	_left_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	split.add_child(_left_pane)
+	_split.add_child(_left_pane)
 
 	var left_vbox := VBoxContainer.new()
 	left_vbox.add_theme_constant_override("separation", 6)
@@ -276,22 +330,22 @@ func _build_ui() -> void:
 	_console_output.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
 	left_vbox.add_child(_console_output)
 
-	# Right Pane (Viewport + HUD + Summary Modal)
-	var right_pane := Control.new()
-	right_pane.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	right_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	right_pane.clip_contents = true
-	split.add_child(right_pane)
+	# Right Pane (Viewport + HUD + Off-Screen Pad Arrow + Summary Modal)
+	_right_pane = Control.new()
+	_right_pane.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_right_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_right_pane.clip_contents = true
+	_split.add_child(_right_pane)
 
 	var vp_container := SubViewportContainer.new()
 	vp_container.stretch = true
 	vp_container.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	right_pane.add_child(vp_container)
+	_right_pane.add_child(vp_container)
 
-	var sub_vp := SubViewport.new()
-	sub_vp.handle_input_locally = false
-	sub_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
-	vp_container.add_child(sub_vp)
+	_sub_vp = SubViewport.new()
+	_sub_vp.handle_input_locally = false
+	_sub_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	vp_container.add_child(_sub_vp)
 
 	# Sky backdrop inside viewport world
 	var world_bg := Polygon2D.new()
@@ -303,21 +357,50 @@ func _build_ui() -> void:
 		Vector2(3000.0, 3000.0),
 		Vector2(-3000.0, 3000.0),
 	])
-	sub_vp.add_child(world_bg)
+	_sub_vp.add_child(world_bg)
 
 	_sim_controller = SimControllerScript.new()
 	_sim_controller.name = "SimulationController"
-	sub_vp.add_child(_sim_controller)
+	_sub_vp.add_child(_sim_controller)
 
 	_camera = GameCameraScript.new()
 	_camera.name = "GameCamera"
-	sub_vp.add_child(_camera)
+	_sub_vp.add_child(_camera)
+
+	# Off-Screen Landing Pad Directional Arrow Overlay (inside unobstructed playfield)
+	var arrow_layer := Control.new()
+	arrow_layer.name = "PadArrowLayer"
+	arrow_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	arrow_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_right_pane.add_child(arrow_layer)
+
+	_pad_arrow_root = Node2D.new()
+	_pad_arrow_root.name = "PadDirectionArrow"
+	_pad_arrow_root.visible = false
+	arrow_layer.add_child(_pad_arrow_root)
+
+	_pad_arrow_shape = Polygon2D.new()
+	_pad_arrow_shape.color = Color(0.32, 0.96, 0.58, 0.95)
+	_pad_arrow_shape.polygon = PackedVector2Array([
+		Vector2(14.0, 0.0),
+		Vector2(-10.0, -9.0),
+		Vector2(-5.0, 0.0),
+		Vector2(-10.0, 9.0),
+	])
+	_pad_arrow_root.add_child(_pad_arrow_shape)
+
+	_pad_arrow_label = Label.new()
+	_pad_arrow_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_pad_arrow_label.text = "PAD"
+	_pad_arrow_label.modulate = Color(0.75, 1.0, 0.85, 1.0)
+	_pad_arrow_label.visible = false
+	arrow_layer.add_child(_pad_arrow_label)
 
 	# Compact HUD Overlay (top-left)
 	var hud_panel := PanelContainer.new()
 	hud_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	hud_panel.position = Vector2(12.0, 12.0)
-	right_pane.add_child(hud_panel)
+	_right_pane.add_child(hud_panel)
 
 	_hud_label = Label.new()
 	_hud_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -334,10 +417,10 @@ func _build_ui() -> void:
 	_manual_hint_label.offset_top = -30.0
 	_manual_hint_label.text = "Manual: W/↑ Main | A/D Lat | Q/E Rot | Shift Fine (25%) | R Reset"
 	_manual_hint_label.visible = false
-	right_pane.add_child(_manual_hint_label)
+	_right_pane.add_child(_manual_hint_label)
 
 	# End-of-Run Summary Modal (centered)
-	_build_summary_modal(right_pane)
+	_build_summary_modal(_right_pane)
 
 
 func _build_summary_modal(parent_node: Control) -> void:
@@ -420,6 +503,8 @@ func _wire_signals() -> void:
 	_sim_controller.telemetry_updated.connect(_on_telemetry_updated)
 	_sim_controller.run_finished.connect(_on_run_finished)
 	_sim_controller.vm_fault_recorded.connect(_on_vm_fault_recorded)
+	_right_pane.resized.connect(_on_playfield_layout_changed)
+	_split.dragged.connect(func(_offset: int): _on_playfield_layout_changed())
 
 
 func _configure_web_bridge() -> void:
@@ -474,8 +559,15 @@ func _qa_get_result() -> Dictionary:
 
 
 func _on_toggle_pane_pressed() -> void:
-	_left_pane.visible = not _left_pane.visible
-	_toggle_pane_btn.text = "◀ Editor" if _left_pane.visible else "▶ Editor"
+	set_editor_open(not _left_pane.visible)
+
+
+func _on_playfield_layout_changed() -> void:
+	if _camera == null or _sim_controller == null:
+		return
+	if not _sim_controller.is_running() or _camera.is_in_overview_mode():
+		_frame_full_level(true)
+	_update_pad_arrow()
 
 
 func _on_level_selected(index: int) -> void:
@@ -604,14 +696,51 @@ func _on_next_level_pressed() -> void:
 func _preview_current_selection() -> void:
 	_sim_controller.preview_level(_current_level_id, _current_seed, _current_mode)
 	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
-	_snap_camera()
+	_frame_full_level(true)
 
 
 func _snap_camera() -> void:
-	var lander: RigidBody2D = _sim_controller.get_lander()
-	if lander != null and _camera != null:
-		var tel: Dictionary = _sim_controller.get_last_telemetry()
-		_camera.snap_to_targets(lander.global_position, _sim_controller.get_pad_godot_pos(), float(tel.get("altitude", 300.0)))
+	_frame_full_level(true)
+
+
+func _frame_full_level(snap: bool) -> void:
+	if _camera == null or _sim_controller == null:
+		return
+	var vp_size: Vector2 = get_unobstructed_viewport_size()
+	var bounds: Rect2 = LevelBaseScript.compute_framing_bounds(_sim_controller.get_level_config())
+	_camera.frame_level_bounds(bounds, vp_size, snap)
+	_update_pad_arrow(vp_size)
+
+
+func _update_pad_arrow(viewport_size: Vector2 = Vector2.ZERO) -> void:
+	if _camera == null or _sim_controller == null or _pad_arrow_root == null:
+		return
+	var vp: Vector2 = viewport_size if (viewport_size.x >= 64.0 and viewport_size.y >= 64.0) else get_unobstructed_viewport_size()
+	var pad_godot: Vector2 = _sim_controller.get_pad_godot_pos()
+	var state: Dictionary = GameCameraScript.compute_offscreen_pad_indicator(
+		_camera.global_position,
+		_camera.zoom.x,
+		vp,
+		pad_godot
+	)
+	_last_pad_indicator = state
+	var show_arrow: bool = bool(state["visible"])
+	_pad_arrow_root.visible = show_arrow
+	if _pad_arrow_label != null:
+		_pad_arrow_label.visible = show_arrow
+	if show_arrow:
+		var arrow_pos: Vector2 = state["position"]
+		_pad_arrow_root.position = arrow_pos
+		_pad_arrow_root.rotation = float(state["rotation"])
+		if _pad_arrow_label != null:
+			var lander: RigidBody2D = _sim_controller.get_lander()
+			var dist: float = lander.global_position.distance_to(pad_godot) if lander != null else float(state["distance"])
+			_pad_arrow_label.text = "PAD %.0fm" % dist
+			var label_offset := Vector2(-28.0, 14.0) if arrow_pos.y < vp.y - 54.0 else Vector2(-28.0, -30.0)
+			_pad_arrow_label.position = Vector2(
+				clampf(arrow_pos.x + label_offset.x, 8.0, maxf(8.0, vp.x - 84.0)),
+				clampf(arrow_pos.y + label_offset.y, 8.0, maxf(8.0, vp.y - 24.0))
+			)
 
 
 func _on_telemetry_updated(tel: Dictionary) -> void:
@@ -640,8 +769,10 @@ func _on_telemetry_updated(tel: Dictionary) -> void:
 	]
 
 	var lander: RigidBody2D = _sim_controller.get_lander()
-	if lander != null and _camera != null:
-		_camera.set_targets(lander.global_position, _sim_controller.get_pad_godot_pos(), float(tel["altitude"]))
+	if lander != null and _camera != null and _sim_controller.is_running():
+		var vp_size: Vector2 = get_unobstructed_viewport_size()
+		_camera.set_flight_targets(lander.global_position, _sim_controller.get_pad_godot_pos(), float(tel["altitude"]), vp_size)
+		_update_pad_arrow(vp_size)
 
 	# Sync newly logged debug() entries from VM ring buffer using monotonic seq IDs.
 	var dbg_log: Array[Dictionary] = _sim_controller.get_debug_log()

@@ -7,6 +7,8 @@ const SimState = preload("res://core/sim/simulation_state.gd")
 const Scoring = preload("res://core/sim/scoring.gd")
 const ScoreVerifier = preload("res://core/sim/score_verifier.gd")
 const WebBridgeScript = preload("res://core/sim/web_bridge.gd")
+const GameCameraScript = preload("res://scenes/ui/game_camera.gd")
+const LevelBaseScript = preload("res://scenes/levels/level_base.gd")
 
 var _failures: Array[String] = []
 var _tests_run: int = 0
@@ -18,6 +20,9 @@ func run_all(tree_root: Window = null) -> Dictionary:
 
 	_run_test("main_scene_configured", _test_main_scene_configured)
 	_run_test("starter_templates_land_all_3_levels_verified", _test_starter_templates_land_all_3_levels_verified)
+	_run_test("level_3_starter_clears_both_gate_and_spire_verified", _test_level_3_starter_clears_both_gate_and_spire_verified)
+	_run_test("camera_full_level_framing_editor_open_and_closed", func(): _test_camera_full_level_framing_editor_open_and_closed(tree_root))
+	_run_test("offscreen_pad_arrow_visibility_and_clamping", _test_offscreen_pad_arrow_visibility_and_clamping)
 	_run_test("web_bridge_qa_contract_and_negative_paths", _test_web_bridge_qa_contract_and_negative_paths)
 	_run_test("main_ui_mounts_wires_qa_bridge_and_verifies_run", func(): _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root))
 
@@ -78,6 +83,126 @@ func _test_starter_templates_land_all_3_levels_verified() -> void:
 		if level_id == "takeoff_obstacle":
 			_assert_eq(summary["liftoff_state"], Scoring.LIFTOFF_CLEARED, "Level 3 starter must clear liftoff before landing")
 		_assert_eq(ver["verdict"], ScoreVerifier.RESULT_VERIFIED, "%s starter template run must verify as VERIFIED" % level_id)
+
+
+func _test_level_3_starter_clears_both_gate_and_spire_verified() -> void:
+	# Arrange: Find one gate seed and one spire seed on Level 3
+	var gate_seed: int = -1
+	var spire_seed: int = -1
+	for s in range(1, 50):
+		var lvl: Dictionary = LevelDefinitions.get_level("takeoff_obstacle", s)
+		var kind: String = str(lvl["obstacle_meta"]["kind"])
+		if kind == "gate" and gate_seed < 0:
+			gate_seed = s
+		elif kind == "spire" and spire_seed < 0:
+			spire_seed = s
+		if gate_seed > 0 and spire_seed > 0:
+			break
+	_assert_true(gate_seed > 0 and spire_seed > 0, "Must find both gate and spire Level 3 seeds")
+
+	for pair in [["gate", gate_seed], ["spire", spire_seed]]:
+		var label: String = pair[0]
+		var seed_val: int = pair[1]
+		var runner = SimState.new()
+		_assert_true(runner.start("takeoff_obstacle", seed_val, StarterTemplate.LEVEL_3_STARTER)["ok"], "L3 starter (%s) compiles" % label)
+		for _t in range(LevelDefinitions.MAX_TICKS + 1):
+			if runner.status != Scoring.STATUS_RUNNING:
+				break
+			runner.step_with_script()
+		var summary: Dictionary = runner.get_summary()
+		var ver: Dictionary = ScoreVerifier.verify_run(runner.build_verification_record())
+		_assert_eq(summary["status"], Scoring.STATUS_LANDED, "LEVEL_3_STARTER must LAND on %s seed %d" % [label, seed_val])
+		_assert_eq(summary["liftoff_state"], Scoring.LIFTOFF_CLEARED, "LEVEL_3_STARTER must clear liftoff on %s seed %d" % [label, seed_val])
+		_assert_true(float(summary["hull_damage"]) == 0.0, "LEVEL_3_STARTER must clear %s obstacle with 0%% damage" % label)
+		_assert_eq(ver["verdict"], ScoreVerifier.RESULT_VERIFIED, "LEVEL_3_STARTER %s run must be VERIFIED" % label)
+
+
+func _test_camera_full_level_framing_editor_open_and_closed(tree_root: Window) -> void:
+	# Arrange
+	var ui: Control = MainUiScene.instantiate()
+	_assert_true(ui != null, "MainUi must instantiate for camera framing test")
+	if ui == null:
+		return
+	if tree_root != null:
+		tree_root.add_child(ui)
+
+	var ctrl: Node2D = ui.get_simulation_controller()
+	var cam: Camera2D = ui.get_camera()
+
+	# Act & Assert across Levels 1, 2, 3 with editor open vs closed
+	for editor_open in [true, false]:
+		ui.set_editor_open(editor_open)
+		var vp_size: Vector2 = ui.get_unobstructed_viewport_size()
+		if editor_open:
+			_assert_true(vp_size.x < 1000.0, "Open editor must reduce unobstructed viewport width")
+		else:
+			_assert_true(vp_size.x >= 1000.0, "Closed editor must expand unobstructed viewport width")
+
+		for level_id in LevelDefinitions.get_all_level_ids():
+			var default_seed: int = LevelDefinitions.get_default_seed(level_id)
+			ctrl.preview_level(level_id, default_seed, "autopilot")
+			ui.reframe_level_for_viewport(vp_size)
+
+			var cfg: Dictionary = ctrl.get_level_config()
+			var visible_rect: Rect2 = GameCameraScript.compute_visible_world_rect(cam.global_position, cam.zoom.x, vp_size)
+			var spawn_g: Vector2 = SimState.aero_to_godot_pos(cfg["spawn_pos"])
+			var pad_g: Vector2 = SimState.aero_to_godot_pos(Vector2(float(cfg["pad_x"]), float(cfg["pad_y"])))
+
+			_assert_true(
+				visible_rect.has_point(spawn_g),
+				"%s (editor_open=%s): craft spawn must be visible inside unobstructed viewport" % [level_id, str(editor_open)]
+			)
+			_assert_true(
+				visible_rect.has_point(pad_g),
+				"%s (editor_open=%s): target landing pad must be visible inside unobstructed viewport" % [level_id, str(editor_open)]
+			)
+			if bool(cfg["starts_on_launch_pad"]):
+				var lp_g: Vector2 = SimState.aero_to_godot_pos(Vector2(float(cfg["launch_pad_x"]), float(cfg["launch_pad_y"])))
+				_assert_true(
+					visible_rect.has_point(lp_g),
+					"%s (editor_open=%s): launch pad must be visible on start" % [level_id, str(editor_open)]
+				)
+			for obs in cfg["obstacles"]:
+				var obs_g: Vector2 = SimState.aero_to_godot_pos(Vector2(float(obs["center_x"]), float(obs["center_y"])))
+				_assert_true(
+					visible_rect.has_point(obs_g),
+					"%s (editor_open=%s): obstacle must be visible on start" % [level_id, str(editor_open)]
+				)
+			# Pad is on-screen during full-level framing, so off-screen pad arrow must be hidden
+			_assert_true(
+				not bool(ui.get_pad_indicator_state()["visible"]),
+				"%s (editor_open=%s): pad arrow must hide when pad is on-screen" % [level_id, str(editor_open)]
+			)
+
+	if tree_root != null:
+		tree_root.remove_child(ui)
+	ui.free()
+
+
+func _test_offscreen_pad_arrow_visibility_and_clamping() -> void:
+	# Arrange: Unobstructed viewport 700x600, camera zoomed on craft at (-450, -50), pad far right at (+450, -50)
+	var vp := Vector2(700.0, 600.0)
+	var pad_pos := Vector2(450.0, -50.0)
+
+	# Act 1: Pad is off-screen to the right
+	var off_right: Dictionary = GameCameraScript.compute_offscreen_pad_indicator(Vector2(-450.0, -50.0), 1.2, vp, pad_pos)
+	# Act 2: Pad is off-screen to the upper-left
+	var off_ul: Dictionary = GameCameraScript.compute_offscreen_pad_indicator(Vector2(1000.0, 500.0), 1.2, vp, pad_pos)
+	# Act 3: Camera centers near pad -> pad is on-screen
+	var on_screen: Dictionary = GameCameraScript.compute_offscreen_pad_indicator(Vector2(420.0, -60.0), 1.2, vp, pad_pos)
+
+	# Assert
+	_assert_true(off_right["visible"], "Arrow must be visible when landing pad is off-screen to the right")
+	var pos_r: Vector2 = off_right["position"]
+	_assert_true(pos_r.x >= 20.0 and pos_r.x <= vp.x - 20.0 and pos_r.y >= 20.0 and pos_r.y <= vp.y - 20.0, "Arrow must clamp inside unobstructed viewport")
+	_assert_true(pos_r.x > vp.x * 0.8, "Rightward off-screen arrow must sit near right viewport edge")
+	_assert_true(absf(float(off_right["rotation"])) < 0.05, "Rightward arrow must point right (~0 rad)")
+
+	_assert_true(off_ul["visible"], "Arrow must be visible when pad is off-screen upper-left")
+	var pos_ul: Vector2 = off_ul["position"]
+	_assert_true(pos_ul.x >= 20.0 and pos_ul.x <= vp.x - 20.0 and pos_ul.y >= 20.0 and pos_ul.y <= vp.y - 20.0, "Upper-left arrow must clamp inside viewport")
+
+	_assert_true(not on_screen["visible"], "Arrow must be hidden when landing pad is visible on-screen")
 
 
 func _test_web_bridge_qa_contract_and_negative_paths() -> void:

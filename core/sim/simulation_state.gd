@@ -18,6 +18,7 @@ const LANDER_HALF_HEIGHT: float = 18.0
 const FIXED_HZ: int = 60
 const FIXED_DT: float = 1.0 / 60.0
 const RAYCAST_MAX_RANGE: float = 2000.0
+const LIDAR_MAX_RANGE: float = 1000.0
 const CLEARANCE_ANGLE_DEG: float = 35.0
 
 
@@ -38,10 +39,7 @@ static func aero_to_godot_force(aero_force: Vector2) -> Vector2:
 
 
 static func wrap_angle_deg(deg: float) -> float:
-	var wrapped: float = fposmod(deg + 180.0, 360.0) - 180.0
-	if is_equal_approx(wrapped, -180.0) and deg > 0.0:
-		return 180.0
-	return wrapped
+	return Scoring.wrap_angle_deg(deg)
 
 
 static func godot_rot_to_aero_angle_deg(rot_rad: float) -> float:
@@ -88,7 +86,8 @@ static func build_telemetry(
 	clearance_left: float,
 	clearance_right: float,
 	level: Dictionary,
-	tick: int
+	tick: int,
+	lidar: Dictionary = {}
 ) -> Dictionary:
 	var aero_pos: Vector2 = godot_to_aero_pos(godot_pos)
 	var aero_vel: Vector2 = godot_to_aero_vel(godot_vel)
@@ -97,6 +96,10 @@ static func build_telemetry(
 
 	var pad_x: float = float(level["pad_x"])
 	var pad_y: float = float(level["pad_y"])
+	var dx_to_pad: float = pad_x - aero_pos.x
+	var dy_to_pad: float = pad_y - aero_pos.y
+
+	var lidar_vals: Dictionary = lidar if not lidar.is_empty() else sample_axis_lidar_aero(aero_pos, dx_to_pad, level)
 
 	return {
 		"pos_x": aero_pos.x,
@@ -110,14 +113,19 @@ static func build_telemetry(
 		"pad_x": pad_x,
 		"pad_y": pad_y,
 		"pad_width": float(level["pad_width"]),
-		"dx_to_pad": pad_x - aero_pos.x,
-		"dy_to_pad": pad_y - aero_pos.y,
+		"dx_to_pad": dx_to_pad,
+		"dy_to_pad": dy_to_pad,
 		"gravity": -float(level["gravity"]),
 		"wind_x": wind_aero.x,
 		"wind_y": wind_aero.y,
 		"altitude": clampf(altitude, 0.0, RAYCAST_MAX_RANGE),
 		"clearance_left": clampf(clearance_left, 0.0, RAYCAST_MAX_RANGE),
 		"clearance_right": clampf(clearance_right, 0.0, RAYCAST_MAX_RANGE),
+		"lidar_x": clampf(float(lidar_vals["lidar_x"]), 0.0, LIDAR_MAX_RANGE),
+		"lidar_y": clampf(float(lidar_vals["lidar_y"]), 0.0, LIDAR_MAX_RANGE),
+		"lidar_left": clampf(float(lidar_vals["lidar_left"]), 0.0, LIDAR_MAX_RANGE),
+		"lidar_right": clampf(float(lidar_vals["lidar_right"]), 0.0, LIDAR_MAX_RANGE),
+		"lidar_up": clampf(float(lidar_vals["lidar_up"]), 0.0, LIDAR_MAX_RANGE),
 		"mass": MASS,
 		"max_thrust_up": MAX_THRUST_UP,
 		"max_thrust_lat": MAX_THRUST_LAT,
@@ -212,8 +220,68 @@ static func check_obstacle_overlap(aero_pos: Vector2, level: Dictionary) -> Dict
 	return {"hit": false}
 
 
-static func raycast_terrain_aero(origin_aero: Vector2, dir_aero: Vector2, level: Dictionary) -> float:
-	var best_dist: float = RAYCAST_MAX_RANGE
+static func sample_axis_lidar_aero(aero_pos: Vector2, dx_to_pad: float, level: Dictionary) -> Dictionary:
+	var hw: float = LANDER_HALF_WIDTH
+	var hh: float = LANDER_HALF_HEIGHT
+	var y_span: float = hh - 2.0
+	var x_span: float = hw - 2.0
+
+	var dir_right := Vector2(1.0, 0.0)
+	var dir_left := Vector2(-1.0, 0.0)
+	var dir_down := Vector2(0.0, -1.0)
+	var dir_up := Vector2(0.0, 1.0)
+
+	var d_right: float = minf(
+		raycast_terrain_aero(Vector2(aero_pos.x + hw, aero_pos.y), dir_right, level, LIDAR_MAX_RANGE),
+		minf(
+			raycast_terrain_aero(Vector2(aero_pos.x + hw, aero_pos.y + y_span), dir_right, level, LIDAR_MAX_RANGE),
+			raycast_terrain_aero(Vector2(aero_pos.x + hw, aero_pos.y - y_span), dir_right, level, LIDAR_MAX_RANGE)
+		)
+	)
+	var d_left: float = minf(
+		raycast_terrain_aero(Vector2(aero_pos.x - hw, aero_pos.y), dir_left, level, LIDAR_MAX_RANGE),
+		minf(
+			raycast_terrain_aero(Vector2(aero_pos.x - hw, aero_pos.y + y_span), dir_left, level, LIDAR_MAX_RANGE),
+			raycast_terrain_aero(Vector2(aero_pos.x - hw, aero_pos.y - y_span), dir_left, level, LIDAR_MAX_RANGE)
+		)
+	)
+	var d_down: float = minf(
+		raycast_terrain_aero(Vector2(aero_pos.x, aero_pos.y - hh), dir_down, level, LIDAR_MAX_RANGE),
+		minf(
+			raycast_terrain_aero(Vector2(aero_pos.x - x_span, aero_pos.y - hh), dir_down, level, LIDAR_MAX_RANGE),
+			raycast_terrain_aero(Vector2(aero_pos.x + x_span, aero_pos.y - hh), dir_down, level, LIDAR_MAX_RANGE)
+		)
+	)
+	var d_up: float = minf(
+		raycast_terrain_aero(Vector2(aero_pos.x, aero_pos.y + hh), dir_up, level, LIDAR_MAX_RANGE),
+		minf(
+			raycast_terrain_aero(Vector2(aero_pos.x - x_span, aero_pos.y + hh), dir_up, level, LIDAR_MAX_RANGE),
+			raycast_terrain_aero(Vector2(aero_pos.x + x_span, aero_pos.y + hh), dir_up, level, LIDAR_MAX_RANGE)
+		)
+	)
+
+	var corridor: Dictionary = level.get("corridor", {})
+	if corridor.has("max_y"):
+		var ceil_dist: float = maxf(0.0, float(corridor["max_y"]) - (aero_pos.y + hh))
+		d_up = minf(d_up, ceil_dist)
+
+	var lidar_x_val: float = d_right if dx_to_pad >= 0.0 else d_left
+	return {
+		"lidar_x": clampf(lidar_x_val, 0.0, LIDAR_MAX_RANGE),
+		"lidar_y": clampf(d_down, 0.0, LIDAR_MAX_RANGE),
+		"lidar_left": clampf(d_left, 0.0, LIDAR_MAX_RANGE),
+		"lidar_right": clampf(d_right, 0.0, LIDAR_MAX_RANGE),
+		"lidar_up": clampf(d_up, 0.0, LIDAR_MAX_RANGE),
+	}
+
+
+static func raycast_terrain_aero(
+	origin_aero: Vector2,
+	dir_aero: Vector2,
+	level: Dictionary,
+	max_range: float = RAYCAST_MAX_RANGE
+) -> float:
+	var best_dist: float = max_range
 	var pad_x: float = float(level["pad_x"])
 	var pad_y: float = float(level["pad_y"])
 	var half_pad: float = float(level["pad_width"]) * 0.5
@@ -547,6 +615,7 @@ func _sample_telemetry() -> Dictionary:
 	var alt: float = raycast_terrain_aero(origin_foot, down_dir, level)
 	var clr_l: float = raycast_terrain_aero(aero_pos, left_dir, level)
 	var clr_r: float = raycast_terrain_aero(aero_pos, right_dir, level)
+	var lidar: Dictionary = sample_axis_lidar_aero(aero_pos, float(level["pad_x"]) - aero_pos.x, level)
 	var wind_aero: Vector2 = wind_model.sample_wind(alt, float(tick) * FIXED_DT, aero_pos.x)
 
 	return build_telemetry(
@@ -561,7 +630,8 @@ func _sample_telemetry() -> Dictionary:
 		clr_l,
 		clr_r,
 		level,
-		tick
+		tick,
+		lidar
 	)
 
 

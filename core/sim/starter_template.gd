@@ -89,14 +89,15 @@ fn on_tick() {
 }
 """
 
-const LEVEL_3_STARTER: String = """# Dead Reckoning — Level 3 Starter Autopilot (Liftoff -> Obstacle -> Pad Landing)
+const LEVEL_3_STARTER: String = """# Dead Reckoning — Level 3 Starter Autopilot (Lidar Obstacle Avoidance)
+# Uses lidar_x (forward X clearance), lidar_y (downward Y clearance), and lidar_up (overhead clearance)
 let climbed = false
 
 fn on_tick() {
 	let abs_dx = abs(dx_to_pad)
 	let cruise_y = pad_y + 245.0
 
-	if pos_y >= cruise_y - 16.0 {
+	if pos_y >= pad_y + 165.0 {
 		climbed = true
 	}
 
@@ -104,23 +105,41 @@ fn on_tick() {
 	let target_vx = 0.0
 
 	if not climbed {
-		# Phase 1: Vertical liftoff and climb to obstacle corridor altitude
+		# Phase 1: Vertical liftoff and initial climb clear of the launch pad
 		target_vy = clamp((cruise_y - pos_y) * 0.35, -8.0, 34.0)
 		target_vx = 0.0
 	} elif abs_dx > 36.0 {
-		# Phase 2: Hold obstacle corridor altitude while crossing toward landing pad
+		# Phase 2: Lidar-guided obstacle traversal (gate or spire) toward target pad
 		target_vy = clamp((cruise_y - pos_y) * 0.45, -14.0, 16.0)
-		let max_vx = 44.0
+		let max_vx = 42.0
 		if abs_dx < 110.0 {
 			max_vx = 16.0
 		}
 		target_vx = clamp(dx_to_pad * 0.34, -max_vx, max_vx)
+
+		# Forward X lidar detects an obstacle wall ahead: brake horizontally and maneuver vertically
+		if lidar_x < 145.0 {
+			target_vx = clamp(dx_to_pad * 0.10, -8.0, 8.0)
+			if lidar_up > 120.0 {
+				target_vy = 20.0
+			} else {
+				target_vy = -12.0
+			}
+		}
+
+		# Maintain vertical safety margins with Y-axis lidars
+		if lidar_y < 52.0 {
+			target_vy = max(target_vy, 12.0)
+		}
+		if lidar_up < 38.0 {
+			target_vy = min(target_vy, -10.0)
+		}
 	} else {
-		# Phase 3: Aligned over target pad -> controlled descent through localized wind
+		# Phase 3: Aligned over target pad -> controlled descent using lidar_y
 		target_vx = clamp(dx_to_pad * 0.28, -8.0, 8.0)
-		if altitude > 85.0 {
+		if lidar_y > 85.0 {
 			target_vy = -26.0
-		} elif altitude > 22.0 {
+		} elif lidar_y > 22.0 {
 			target_vy = -9.0
 		} else {
 			target_vy = -2.4

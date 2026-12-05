@@ -30,6 +30,8 @@ func run_all() -> Dictionary:
 	_run_test("level_1_2_3_rules_and_safety_invariants", _test_level_1_2_3_rules_and_safety_invariants)
 	_run_test("level_3_liftoff_safeguard_and_hazards", _test_level_3_liftoff_safeguard_and_hazards)
 	_run_test("level_3_takeoff_obstacle_landing_flow", _test_level_3_takeoff_obstacle_landing_flow)
+	_run_test("deterministic_xy_lidar_terrain_and_obstacles", _test_deterministic_xy_lidar_terrain_and_obstacles)
+	_run_test("full_360_spin_in_flight_and_upright_landing", _test_full_360_spin_in_flight_and_upright_landing)
 	_run_test("score_verification_verified_and_mismatch", _test_score_verification_verified_and_mismatch)
 	_run_test("determinism_two_run_hash_check", _test_determinism_two_run_hash_check)
 	_run_test("scene_lander_and_levels_integrity", _test_scene_lander_and_levels_integrity)
@@ -509,6 +511,134 @@ fn on_tick() {
 		_assert_eq(summary["liftoff_state"], Scoring.LIFTOFF_CLEARED, "L3 seed %d must clear liftoff" % test_seed)
 		_assert_eq(summary["status"], Scoring.STATUS_LANDED, "L3 seed %d (%s wind) must LAND cleanly" % [test_seed, lvl["wind_zone"]])
 		_assert_true(int(summary["score"]) >= 100, "L3 seed %d landed score >= 100" % test_seed)
+
+
+func _test_deterministic_xy_lidar_terrain_and_obstacles() -> void:
+	# Arrange: Find a Level 3 gate seed so we test horizontal obstacle, downward terrain, and overhead pylon lidars
+	var gate_seed: int = -1
+	for s in range(1, 50):
+		var cand: Dictionary = LevelDefinitions.get_level("takeoff_obstacle", s)
+		if str(cand["obstacle_meta"]["kind"]) == "gate":
+			gate_seed = s
+			break
+	_assert_true(gate_seed > 0, "Must locate a Level 3 gate seed for lidar test")
+	if gate_seed <= 0:
+		return
+
+	var level: Dictionary = LevelDefinitions.get_level("takeoff_obstacle", gate_seed)
+	var lower_obs: Dictionary = level["obstacles"][0]
+	var upper_obs: Dictionary = level["obstacles"][1]
+	var obs_left_face: float = float(lower_obs["center_x"]) - float(lower_obs["width"]) * 0.5
+	var lower_top: float = float(lower_obs["center_y"]) + float(lower_obs["height"]) * 0.5
+	var upper_bottom: float = float(upper_obs["center_y"]) - float(upper_obs["height"]) * 0.5
+
+	# Position 1: Directly left of lower pylon by exactly 80.0 units from right hull edge
+	var pos_in_front := Vector2(obs_left_face - SimState.LANDER_HALF_WIDTH - 80.0, float(lower_obs["center_y"]))
+	var lidar_front_a: Dictionary = SimState.sample_axis_lidar_aero(pos_in_front, float(level["pad_x"]) - pos_in_front.x, level)
+	var lidar_front_b: Dictionary = SimState.sample_axis_lidar_aero(pos_in_front, float(level["pad_x"]) - pos_in_front.x, level)
+
+	# Position 2: Centered inside the gate gap between lower_top and upper_bottom
+	var mid_gap_y: float = (lower_top + upper_bottom) * 0.5
+	var pos_in_gap := Vector2(float(lower_obs["center_x"]), mid_gap_y)
+	var lidar_gap: Dictionary = SimState.sample_axis_lidar_aero(pos_in_gap, float(level["pad_x"]) - pos_in_gap.x, level)
+
+	# Position 3: Verify DSL script can read all 5 lidar telemetry identifiers cleanly
+	var lidar_dsl: String = """
+let rx = 0.0
+let ry = 0.0
+let rl = 0.0
+let rr = 0.0
+let ru = 0.0
+fn on_tick() {
+	rx = lidar_x
+	ry = lidar_y
+	rl = lidar_left
+	rr = lidar_right
+	ru = lidar_up
+	set_thrust(0.0, 0.0, 0.0, 0.0, 0.0)
+}
+"""
+	var runner = SimState.new()
+	_assert_true(runner.start("takeoff_obstacle", gate_seed, lidar_dsl)["ok"], "Lidar DSL script must compile and start cleanly")
+	runner.godot_pos = SimState.aero_to_godot_pos(pos_in_front)
+	runner.step_with_script()
+	var vm_vars: Dictionary = runner.vm.get_persistent_vars()
+
+	# Assert
+	_assert_eq(lidar_front_a, lidar_front_b, "Axis lidar sampling must be 100% deterministic")
+	_assert_near(float(lidar_front_a["lidar_right"]), 80.0, 1e-3, "lidar_right must match exact 80.0 distance to obstacle face")
+	_assert_near(float(lidar_front_a["lidar_x"]), 80.0, 1e-3, "lidar_x forward toward pad must match lidar_right (80.0)")
+	_assert_near(float(vm_vars["rx"]), 80.0, 1e-3, "VM telemetry lidar_x must equal 80.0")
+	_assert_near(float(vm_vars["rr"]), 80.0, 1e-3, "VM telemetry lidar_right must equal 80.0")
+	_assert_true(float(vm_vars["ry"]) >= 0.0 and float(vm_vars["ry"]) <= SimState.LIDAR_MAX_RANGE, "lidar_y clamped to [0, 1000]")
+	_assert_true(float(vm_vars["rl"]) >= 0.0 and float(vm_vars["rl"]) <= SimState.LIDAR_MAX_RANGE, "lidar_left clamped to [0, 1000]")
+	_assert_true(float(vm_vars["ru"]) >= 0.0 and float(vm_vars["ru"]) <= SimState.LIDAR_MAX_RANGE, "lidar_up clamped to [0, 1000]")
+
+	var expected_down_gap: float = (mid_gap_y - SimState.LANDER_HALF_HEIGHT) - lower_top
+	var expected_up_gap: float = upper_bottom - (mid_gap_y + SimState.LANDER_HALF_HEIGHT)
+	_assert_near(float(lidar_gap["lidar_y"]), expected_down_gap, 1e-3, "lidar_y inside gate gap matches distance to lower pylon")
+	_assert_near(float(lidar_gap["lidar_up"]), expected_up_gap, 1e-3, "lidar_up inside gate gap matches distance to upper pylon")
+
+
+func _test_full_360_spin_in_flight_and_upright_landing() -> void:
+	# Arrange & Act 1: Direct Scoring angle-wrapping unit boundary checks
+	var dmg_pos_360: float = Scoring.compute_touchdown_damage(0.0, -2.0, 360.0, 3.0, 5.0, 8.0)
+	var dmg_neg_360: float = Scoring.compute_touchdown_damage(0.0, -2.0, -360.0, 3.0, 5.0, 8.0)
+	var dmg_720: float = Scoring.compute_touchdown_damage(0.0, -2.0, 720.0, 3.0, 5.0, 8.0)
+	var dmg_365: float = Scoring.compute_touchdown_damage(0.0, -2.0, 365.0, 3.0, 5.0, 8.0)
+	var dmg_375: float = Scoring.compute_touchdown_damage(0.0, -2.0, 375.0, 3.0, 5.0, 8.0)
+
+	# Assert 1: 360/-360/720/365 deg wrap within safe_angle (8 deg) -> 0 damage; 375 -> 15 deg -> (15-8)*4 = 28 damage
+	_assert_near(dmg_pos_360, 0.0, 1e-9, "+360 deg touchdown must incur 0 angle damage")
+	_assert_near(dmg_neg_360, 0.0, 1e-9, "-360 deg touchdown must incur 0 angle damage")
+	_assert_near(dmg_720, 0.0, 1e-9, "+720 deg touchdown must incur 0 angle damage")
+	_assert_near(dmg_365, 0.0, 1e-9, "+365 deg (= +5 deg) touchdown within safe_angle must incur 0 damage")
+	_assert_near(dmg_375, 28.0, 1e-6, "+375 deg (= +15 deg) touchdown must incur (15-8)*4 = 28 damage")
+
+	# Arrange & Act 2: Complete a full 360 deg spin in free flight then land upright on Level 1 pad
+	var runner = SimState.new()
+	_assert_true(runner.start("calibration", 1001)["ok"], "360 spin flight start")
+	var pad_x: float = float(runner.level["pad_x"])
+	var pad_y: float = float(runner.level["pad_y"])
+	# Start hovering cleanly over pad center at height 160 so we can spin 360 deg and touch down upright
+	runner.godot_pos = SimState.aero_to_godot_pos(Vector2(pad_x, pad_y + 160.0))
+	runner.godot_vel = Vector2.ZERO
+	runner.godot_rot = 0.0
+	runner.godot_ang_vel = 0.0
+
+	# Spin CW at 90 deg/s^2 for 120 ticks (2s -> 180 deg, ang_vel = 180 deg/s), then brake CCW for 120 ticks (2s -> 360 deg, ang_vel = 0)!
+	for t in range(240):
+		var cw_val: float = 1.0 if t < 120 else 0.0
+		var ccw_val: float = 1.0 if t >= 120 else 0.0
+		# Keep lander centered vertically above pad during spin (only apply tiny hover when upright)
+		var up_val: float = 0.35 if absf(SimState.godot_rot_to_aero_angle_deg(runner.godot_rot)) < 30.0 else 0.0
+		runner.step_with_command(ThrusterCommand.create(up_val, 0.0, 0.0, cw_val, ccw_val))
+
+	var rot_after_spin_deg: float = rad_to_deg(runner.godot_rot)
+	var damage_after_spin: float = runner.hull_damage
+
+	# Gently descend upright at -3.5 u/s (< safe_vy=5.0) to touch down on pad while raw godot_rot stays near +360 deg (TAU)
+	for _t in range(3000):
+		if runner.status != Scoring.STATUS_RUNNING:
+			break
+		var tel: Dictionary = runner._sample_telemetry()
+		var hover_up: float = (-float(tel["gravity"]) * SimState.MASS) / SimState.MAX_THRUST_UP
+		var up_cmd: float = clampf(hover_up + (-3.5 - float(tel["vy"])) * 0.28, 0.0, 1.0)
+		var lat_norm: float = ((clampf(float(tel["dx_to_pad"]) * 0.3, -6.0, 6.0) - float(tel["vx"])) * 1.5 * SimState.MASS) / SimState.MAX_THRUST_LAT
+		var rot_cmd: float = (-float(tel["angle"]) * 0.12) - (float(tel["angular_vel"]) * 0.06)
+		runner.step_with_command(ThrusterCommand.create(
+			up_cmd,
+			clampf(-lat_norm, 0.0, 1.0),
+			clampf(lat_norm, 0.0, 1.0),
+			clampf(rot_cmd, 0.0, 1.0),
+			clampf(-rot_cmd, 0.0, 1.0)
+		))
+
+	# Assert 2: Full 360 deg spin completed with 0 flight damage AND clean 0-damage upright landing!
+	_assert_true(rot_after_spin_deg >= 355.0, "Lander must have rotated through a full 360 deg spin (got %.1f deg)" % rot_after_spin_deg)
+	_assert_near(damage_after_spin, 0.0, 1e-9, "Rotating 360 deg in free flight must deal 0 hull damage")
+	_assert_eq(runner.status, Scoring.STATUS_LANDED, "Upright landing after 360 deg spin must succeed as LANDED")
+	_assert_near(runner.hull_damage, 0.0, 1e-9, "Landing upright at ~360 deg must incur 0 angle-excess hull damage")
 
 
 func _test_score_verification_verified_and_mismatch() -> void:

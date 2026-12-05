@@ -31,6 +31,62 @@ func get_level_config() -> Dictionary:
 	return _config
 
 
+func get_framing_bounds() -> Rect2:
+	return compute_framing_bounds(get_level_config())
+
+
+static func compute_framing_bounds(level_config: Dictionary) -> Rect2:
+	if level_config.is_empty():
+		return Rect2(Vector2(-400.0, -400.0), Vector2(800.0, 450.0))
+
+	var spawn_aero: Vector2 = level_config.get("spawn_pos", Vector2.ZERO)
+	var pad_x: float = float(level_config.get("pad_x", 0.0))
+	var pad_y: float = float(level_config.get("pad_y", 0.0))
+	var pad_half: float = float(level_config.get("pad_width", 120.0)) * 0.5
+
+	var min_x: float = minf(spawn_aero.x - SimState.LANDER_HALF_WIDTH - 20.0, pad_x - pad_half)
+	var max_x: float = maxf(spawn_aero.x + SimState.LANDER_HALF_WIDTH + 20.0, pad_x + pad_half)
+	var min_y_aero: float = minf(spawn_aero.y - SimState.LANDER_HALF_HEIGHT, pad_y - PAD_THICKNESS)
+	var max_y_aero: float = maxf(spawn_aero.y + SimState.LANDER_HALF_HEIGHT + 24.0, pad_y + 40.0)
+
+	if bool(level_config.get("starts_on_launch_pad", false)):
+		var lp_x: float = float(level_config.get("launch_pad_x", 0.0))
+		var lp_y: float = float(level_config.get("launch_pad_y", 0.0))
+		var lp_half: float = float(level_config.get("launch_pad_width", 120.0)) * 0.5
+		min_x = minf(min_x, lp_x - lp_half)
+		max_x = maxf(max_x, lp_x + lp_half)
+		min_y_aero = minf(min_y_aero, lp_y - PAD_THICKNESS)
+		max_y_aero = maxf(max_y_aero, lp_y + 60.0)
+
+	var obstacles: Array = level_config.get("obstacles", [])
+	for obs in obstacles:
+		var ox: float = float(obs["center_x"])
+		var oy: float = float(obs["center_y"])
+		var hw: float = float(obs["width"]) * 0.5
+		var hh: float = float(obs["height"]) * 0.5
+		min_x = minf(min_x, ox - hw)
+		max_x = maxf(max_x, ox + hw)
+		min_y_aero = minf(min_y_aero, oy - hh)
+		max_y_aero = maxf(max_y_aero, oy + hh)
+
+	var span_min_x: float = min_x - 80.0
+	var span_max_x: float = max_x + 80.0
+	var segments: Array = level_config.get("terrain_segments", [])
+	for seg in segments:
+		var poly: PackedVector2Array = seg
+		for pt in poly:
+			if pt.x >= span_min_x and pt.x <= span_max_x:
+				min_y_aero = minf(min_y_aero, pt.y)
+				max_y_aero = maxf(max_y_aero, pt.y)
+
+	# Convert aerospace (+Y up) bounding box into Godot (+Y down) Rect2 with HUD/edge padding.
+	var left_g: float = min_x - 75.0
+	var right_g: float = max_x + 75.0
+	var top_g: float = -(max_y_aero + 85.0)
+	var bottom_g: float = -(min_y_aero - 60.0)
+	return Rect2(Vector2(left_g, top_g), Vector2(maxf(200.0, right_g - left_g), maxf(160.0, bottom_g - top_g)))
+
+
 func build_geometry() -> void:
 	if _built:
 		return

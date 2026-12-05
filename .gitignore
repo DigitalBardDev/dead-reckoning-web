@@ -4,6 +4,21 @@
 
 # Local build & export outputs
 build/
+AGENTS.md
+readme_prompt.txt
 
 # Environment & local secrets
 .env
+# Local planning & spec docs (keep local-only if not desired in Git)
+docs/
+dead_reckoning_spec_*.md
+plan.md
+
+# Editor, OS & test temp artifacts
+.vscode/
+.DS_Store
+Thumbs.db
+*.import
+*.translation
+test-results/
+playwright-report/

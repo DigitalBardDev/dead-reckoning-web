@@ -1,12 +1,14 @@
 extends SceneTree
 
+const TestVm = preload("res://tests/tier1/test_vm.gd")
+
 var _failures: Array[String] = []
 
 
 func _init() -> void:
 	_run_all()
 	if _failures.is_empty():
-		print("[TIER1] PASS: All project bootstrap checks passed.")
+		print("[TIER1] PASS: All Tier 1 checks passed.")
 		quit(0)
 	else:
 		for msg in _failures:
@@ -20,6 +22,12 @@ func _run_all() -> void:
 	_test_renderer_configuration()
 	_test_physics_configuration()
 	_test_input_actions()
+
+	var vm_suite = TestVm.new()
+	var vm_res: Dictionary = vm_suite.run_all()
+	print("[TIER1] VM suite executed %d test(s)." % int(vm_res["tests_run"]))
+	for err in vm_res["failures"]:
+		_failures.append("[VM] " + str(err))
 
 
 func _assert_eq(actual: Variant, expected: Variant, label: String) -> void:

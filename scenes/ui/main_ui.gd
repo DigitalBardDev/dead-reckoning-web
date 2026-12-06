@@ -9,7 +9,7 @@ const DslHighlighterScript = preload("res://scenes/ui/dsl_syntax_highlighter.gd"
 const GameCameraScript = preload("res://scenes/ui/game_camera.gd")
 const LevelBaseScript = preload("res://scenes/levels/level_base.gd")
 
-const CONSOLE_RING_CAPACITY: int = 64
+const CONSOLE_RING_CAPACITY: int = 1024
 const ERROR_LINE_BG := Color(0.55, 0.14, 0.16, 0.55)
 const CLEAR_LINE_BG := Color(0.0, 0.0, 0.0, 0.0)
 
@@ -134,6 +134,10 @@ func get_unobstructed_viewport_size() -> Vector2:
 
 func get_pad_indicator_state() -> Dictionary:
 	return _last_pad_indicator.duplicate()
+
+
+func get_console_lines() -> Array[String]:
+	return _console_lines.duplicate()
 
 
 func reframe_level_for_viewport(viewport_size: Vector2 = Vector2.ZERO) -> Dictionary:
@@ -321,7 +325,7 @@ func _build_ui() -> void:
 
 	# Ring-Buffered Error / Debug Console
 	var console_header := Label.new()
-	console_header.text = "Console (Errors & Debug — 64-entry ring buffer)"
+	console_header.text = "Console (Errors & Debug — 1024-line log buffer)"
 	left_vbox.add_child(console_header)
 
 	_console_output = TextEdit.new()
@@ -415,7 +419,7 @@ func _build_ui() -> void:
 	_manual_hint_label.anchor_bottom = 1.0
 	_manual_hint_label.offset_left = 12.0
 	_manual_hint_label.offset_top = -30.0
-	_manual_hint_label.text = "Manual: W/↑ Main | A/D Lat | Q/E Rot | Shift Fine (25%) | R Reset"
+	_manual_hint_label.text = "Manual: W/↑ Main | A/D Lat | Q/E Rot | Hold Shift: 25% Limiter | R Reset"
 	_manual_hint_label.visible = false
 	_right_pane.add_child(_manual_hint_label)
 
@@ -637,6 +641,8 @@ func _start_active_run() -> Dictionary:
 
 	if _current_mode == SimControllerScript.MODE_MANUAL:
 		_code_edit.release_focus()
+		if get_viewport() != null:
+			get_viewport().gui_release_focus()
 
 	var script_src: String = _code_edit.text if _current_mode == SimControllerScript.MODE_AUTOPILOT else ""
 	var res: Dictionary = _sim_controller.start_run(_current_level_id, _current_seed, _current_mode, script_src)
@@ -745,7 +751,12 @@ func _update_pad_arrow(viewport_size: Vector2 = Vector2.ZERO) -> void:
 
 func _on_telemetry_updated(tel: Dictionary) -> void:
 	var mode_tag: String = _sim_controller.get_mode().to_upper()
+	if mode_tag == "MANUAL" and _sim_controller.is_fine_thrust_limiter_active():
+		mode_tag = "MANUAL [25% LIMIT]"
 	var cfg: Dictionary = _sim_controller.get_level_config()
+	var init_fuel: float = maxf(1e-6, _sim_controller.get_initial_fuel())
+	var cur_fuel: float = float(tel["fuel"])
+	var fuel_pct: float = clampf((cur_fuel / init_fuel) * 100.0, 0.0, 100.0)
 	var extra_line: String = ""
 	if bool(cfg.get("starts_on_launch_pad", false)):
 		extra_line = "\nLIFTOFF: %s  |  WIND ZONE: %s" % [
@@ -754,13 +765,15 @@ func _on_telemetry_updated(tel: Dictionary) -> void:
 		]
 	_hud_label.text = (
 		"ALT: %6.1f  |  VX: %6.2f  |  VY: %6.2f  |  ANG: %6.1f°\n"
-		+ "FUEL: %5.1f%%  |  HULL: %5.1f%%  |  WIND_X: %6.1f N  |  TICK: %d  |  %s%s"
+		+ "FUEL: %5.1f/%.0f (%4.0f%%)  |  HULL: %5.1f%%  |  WIND_X: %6.1f N  |  TICK: %d  |  %s%s"
 	) % [
 		float(tel["altitude"]),
 		float(tel["vx"]),
 		float(tel["vy"]),
 		float(tel["angle"]),
-		float(tel["fuel"]),
+		cur_fuel,
+		init_fuel,
+		fuel_pct,
 		float(tel["hull_damage"]),
 		float(tel["wind_x"]),
 		int(tel["tick"]),

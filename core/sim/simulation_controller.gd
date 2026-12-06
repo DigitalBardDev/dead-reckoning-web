@@ -98,6 +98,10 @@ func start_run(
 	return {"ok": true}
 
 
+func is_fine_thrust_limiter_active() -> bool:
+	return Input.is_action_pressed("fine_thrust") or Input.is_key_pressed(KEY_SHIFT)
+
+
 func step_one_tick() -> void:
 	if not _active or _sim.status != Scoring.STATUS_RUNNING:
 		return
@@ -111,7 +115,7 @@ func step_one_tick() -> void:
 				Input.is_action_pressed("thrust_right"),
 				Input.is_action_pressed("rot_cw"),
 				Input.is_action_pressed("rot_ccw"),
-				Input.is_action_pressed("fine_thrust")
+				is_fine_thrust_limiter_active()
 			)
 			_sim.step_with_command(raw_cmd)
 		MODE_AUTOPILOT:
@@ -167,6 +171,10 @@ func get_tick() -> int:
 
 func get_fuel() -> float:
 	return _sim.fuel
+
+
+func get_initial_fuel() -> float:
+	return _sim.initial_fuel
 
 
 func get_hull_damage() -> float:
@@ -265,7 +273,7 @@ func _conclude_run() -> void:
 			dx_to_pad,
 			float(_sim.level["pad_width"]),
 			_sim.fuel,
-			SimState.INITIAL_FUEL,
+			_sim.initial_fuel,
 			_sim.tick,
 			_sim.hull_damage
 		)

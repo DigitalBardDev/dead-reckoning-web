@@ -100,6 +100,8 @@ static func build_telemetry(
 	var dy_to_pad: float = pad_y - aero_pos.y
 
 	var lidar_vals: Dictionary = lidar if not lidar.is_empty() else sample_axis_lidar_aero(aero_pos, dx_to_pad, level)
+	var obs_vals: Dictionary = sample_obstacle_sensor_aero(aero_pos, dx_to_pad, level)
+	var lidar_down_val: float = clampf(float(lidar_vals.get("lidar_down", lidar_vals["lidar_y"])), 0.0, LIDAR_MAX_RANGE)
 
 	return {
 		"pos_x": aero_pos.x,
@@ -122,10 +124,15 @@ static func build_telemetry(
 		"clearance_left": clampf(clearance_left, 0.0, RAYCAST_MAX_RANGE),
 		"clearance_right": clampf(clearance_right, 0.0, RAYCAST_MAX_RANGE),
 		"lidar_x": clampf(float(lidar_vals["lidar_x"]), 0.0, LIDAR_MAX_RANGE),
-		"lidar_y": clampf(float(lidar_vals["lidar_y"]), 0.0, LIDAR_MAX_RANGE),
+		"lidar_y": lidar_down_val,
+		"lidar_down": lidar_down_val,
 		"lidar_left": clampf(float(lidar_vals["lidar_left"]), 0.0, LIDAR_MAX_RANGE),
 		"lidar_right": clampf(float(lidar_vals["lidar_right"]), 0.0, LIDAR_MAX_RANGE),
 		"lidar_up": clampf(float(lidar_vals["lidar_up"]), 0.0, LIDAR_MAX_RANGE),
+		"obstacle_dist": clampf(float(obs_vals["obstacle_dist"]), 0.0, LIDAR_MAX_RANGE),
+		"obstacle_gap_dy": float(obs_vals["obstacle_gap_dy"]),
+		"obstacle_gap_height": clampf(float(obs_vals["obstacle_gap_height"]), 0.0, LIDAR_MAX_RANGE),
+		"obstacle_gap_y": float(obs_vals["obstacle_gap_y"]),
 		"mass": MASS,
 		"max_thrust_up": MAX_THRUST_UP,
 		"max_thrust_lat": MAX_THRUST_LAT,
@@ -152,6 +159,7 @@ static func compute_run_hash(summary: Dictionary) -> String:
 		"%.6f" % float(summary.get("angle", 0.0)),
 		"%.6f" % float(summary.get("angular_vel", 0.0)),
 		"%.6f" % float(summary.get("fuel", 0.0)),
+		"%.6f" % float(summary.get("initial_fuel", INITIAL_FUEL)),
 		"%.6f" % float(summary.get("hull_damage", 0.0)),
 		str(summary.get("command_count", 0)),
 	])
@@ -266,12 +274,120 @@ static func sample_axis_lidar_aero(aero_pos: Vector2, dx_to_pad: float, level: D
 		d_up = minf(d_up, ceil_dist)
 
 	var lidar_x_val: float = d_right if dx_to_pad >= 0.0 else d_left
+	var d_down_clamped: float = clampf(d_down, 0.0, LIDAR_MAX_RANGE)
 	return {
 		"lidar_x": clampf(lidar_x_val, 0.0, LIDAR_MAX_RANGE),
-		"lidar_y": clampf(d_down, 0.0, LIDAR_MAX_RANGE),
+		"lidar_y": d_down_clamped,
+		"lidar_down": d_down_clamped,
 		"lidar_left": clampf(d_left, 0.0, LIDAR_MAX_RANGE),
 		"lidar_right": clampf(d_right, 0.0, LIDAR_MAX_RANGE),
 		"lidar_up": clampf(d_up, 0.0, LIDAR_MAX_RANGE),
+	}
+
+
+static func sample_obstacle_sensor_aero(aero_pos: Vector2, dx_to_pad: float, level: Dictionary) -> Dictionary:
+	var pad_x: float = float(level.get("pad_x", 0.0))
+	var pad_y: float = float(level.get("pad_y", 0.0))
+	var pad_half: float = float(level.get("pad_width", 120.0)) * 0.5
+	var obstacles: Array = level.get("obstacles", [])
+	if obstacles.is_empty():
+		return {
+			"obstacle_dist": LIDAR_MAX_RANGE,
+			"obstacle_gap_dy": 0.0,
+			"obstacle_gap_height": LIDAR_MAX_RANGE,
+			"obstacle_gap_y": pad_y,
+		}
+
+	var forward_right: bool = dx_to_pad >= 0.0
+	var hw: float = LANDER_HALF_WIDTH
+	var clear_margin: float = 12.0
+
+	var nearest_dist: float = LIDAR_MAX_RANGE + 1.0
+	var nearest_col_x: float = 0.0
+	var found: bool = false
+
+	for obs in obstacles:
+		var cx: float = float(obs["center_x"])
+		var ohw: float = float(obs["width"]) * 0.5
+		var o_left: float = cx - ohw
+		var o_right: float = cx + ohw
+		var dist: float = 0.0
+
+		if forward_right:
+			if (aero_pos.x - hw) > (o_right + clear_margin):
+				continue
+			if o_left > (pad_x + pad_half):
+				continue
+			dist = maxf(0.0, o_left - (aero_pos.x + hw))
+		else:
+			if (aero_pos.x + hw) < (o_left - clear_margin):
+				continue
+			if o_right < (pad_x - pad_half):
+				continue
+			dist = maxf(0.0, (aero_pos.x - hw) - o_right)
+
+		if dist <= LIDAR_MAX_RANGE and dist < nearest_dist:
+			nearest_dist = dist
+			nearest_col_x = cx
+			found = true
+
+	if not found:
+		return {
+			"obstacle_dist": LIDAR_MAX_RANGE,
+			"obstacle_gap_dy": 0.0,
+			"obstacle_gap_height": LIDAR_MAX_RANGE,
+			"obstacle_gap_y": pad_y,
+		}
+
+	# Collect vertical obstacle intervals belonging to the nearest upcoming obstacle column.
+	var blocked: Array[Vector2] = []
+	for obs in obstacles:
+		var cx: float = float(obs["center_x"])
+		if absf(cx - nearest_col_x) <= 24.0:
+			var cy: float = float(obs["center_y"])
+			var ohh: float = float(obs["height"]) * 0.5
+			blocked.append(Vector2(cy - ohh, cy + ohh))
+	blocked.sort_custom(func(a: Vector2, b: Vector2) -> bool: return a.x < b.x)
+
+	var ground_y: float = sample_terrain_height_at(nearest_col_x, level)
+	var corridor: Dictionary = level.get("corridor", {})
+	var ceiling_y: float = float(corridor.get("max_y", 700.0))
+
+	var best_lo: float = ground_y
+	var best_hi: float = ground_y
+	var best_h: float = -1.0
+	var cursor: float = ground_y
+	for seg in blocked:
+		if seg.x > cursor:
+			var gap_h: float = seg.x - cursor
+			if gap_h > best_h:
+				best_h = gap_h
+				best_lo = cursor
+				best_hi = seg.x
+		cursor = maxf(cursor, seg.y)
+	if ceiling_y > cursor:
+		var top_h: float = ceiling_y - cursor
+		if top_h > best_h:
+			best_h = top_h
+			best_lo = cursor
+			best_hi = ceiling_y
+
+	if best_h <= 0.0:
+		return {
+			"obstacle_dist": clampf(nearest_dist, 0.0, LIDAR_MAX_RANGE),
+			"obstacle_gap_dy": 0.0,
+			"obstacle_gap_height": 0.0,
+			"obstacle_gap_y": aero_pos.y,
+		}
+
+	var bounded_above: bool = best_hi < (ceiling_y - 1.0)
+	var safe_pass_y: float = (best_lo + best_hi) * 0.5 if bounded_above else minf(best_lo + 75.0, (best_lo + best_hi) * 0.5)
+
+	return {
+		"obstacle_dist": clampf(nearest_dist, 0.0, LIDAR_MAX_RANGE),
+		"obstacle_gap_dy": safe_pass_y - aero_pos.y,
+		"obstacle_gap_height": clampf(best_h, 0.0, LIDAR_MAX_RANGE),
+		"obstacle_gap_y": safe_pass_y,
 	}
 
 
@@ -391,6 +507,7 @@ var godot_pos: Vector2 = Vector2.ZERO
 var godot_vel: Vector2 = Vector2.ZERO
 var godot_rot: float = 0.0
 var godot_ang_vel: float = 0.0
+var initial_fuel: float = INITIAL_FUEL
 var fuel: float = INITIAL_FUEL
 var hull_damage: float = 0.0
 var tick: int = 0
@@ -418,7 +535,8 @@ func start(level_id: String, p_seed: int = -1, p_script_source: String = "") -> 
 	godot_vel = Vector2(spawn_vel_aero.x, -spawn_vel_aero.y)
 	godot_rot = deg_to_rad(float(level["spawn_angle_deg"]))
 	godot_ang_vel = 0.0
-	fuel = INITIAL_FUEL
+	initial_fuel = float(level.get("initial_fuel", INITIAL_FUEL))
+	fuel = initial_fuel
 	hull_damage = 0.0
 	tick = 0
 	status = Scoring.STATUS_RUNNING
@@ -569,7 +687,7 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 				aero_vel.y,
 				angle_deg,
 				fuel,
-				INITIAL_FUEL,
+				initial_fuel,
 				hull_damage,
 				tick,
 				level,
@@ -653,6 +771,7 @@ func get_summary() -> Dictionary:
 		"vy": aero_vel.y,
 		"angle": godot_rot_to_aero_angle_deg(godot_rot),
 		"angular_vel": rad_to_deg(godot_ang_vel),
+		"initial_fuel": initial_fuel,
 		"fuel": fuel,
 		"fuel_remaining": fuel,
 		"hull_damage": hull_damage,
@@ -676,6 +795,7 @@ func build_verification_record() -> Dictionary:
 		"status": str(summary["status"]),
 		"score": int(summary["score"]),
 		"tick": int(summary["tick"]),
+		"initial_fuel": float(summary["initial_fuel"]),
 		"fuel_remaining": float(summary["fuel_remaining"]),
 		"hull_damage": float(summary["hull_damage"]),
 		"run_hash": str(summary["run_hash"]),

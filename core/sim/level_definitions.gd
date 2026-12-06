@@ -31,6 +31,13 @@ const CORRIDOR_MIN_X: float = -800.0
 const CORRIDOR_MAX_X: float = 800.0
 const CORRIDOR_MIN_Y: float = -120.0
 const CORRIDOR_MAX_Y: float = 700.0
+const MIN_INITIAL_FUEL: float = 80.0
+const MAX_INITIAL_FUEL: float = 220.0
+const REF_MASS: float = 1000.0
+const REF_MAX_THRUST_UP: float = 18000.0
+const REF_MAX_THRUST_LAT: float = 4500.0
+const REF_BURN_UP: float = 2.5
+const REF_BURN_LAT: float = 0.6
 
 
 static func resolve_level_id(level_id: String) -> String:
@@ -63,15 +70,80 @@ static func get_level(level_id: String, run_seed: int = -1) -> Dictionary:
 	var layout_rng := RandomNumberGenerator.new()
 	layout_rng.seed = WindModel.derive_stream_seed(canonical, effective_seed, "layout")
 
+	var level: Dictionary = {}
 	match canonical:
 		"calibration":
-			return _build_level_1(effective_seed, layout_rng)
+			level = _build_level_1(effective_seed, layout_rng)
 		"crosswind":
-			return _build_level_2(effective_seed, layout_rng)
+			level = _build_level_2(effective_seed, layout_rng)
 		"takeoff_obstacle":
-			return _build_level_3(effective_seed, layout_rng)
+			level = _build_level_3(effective_seed, layout_rng)
 		_:
 			return {}
+
+	level["initial_fuel"] = compute_initial_fuel(level)
+	return level
+
+
+static func compute_initial_fuel(level: Dictionary) -> float:
+	var gravity: float = float(level.get("gravity", GRAVITY_1G))
+	var spawn_pos: Vector2 = level.get("spawn_pos", Vector2.ZERO)
+	var pad_x: float = float(level.get("pad_x", 0.0))
+	var pad_y: float = float(level.get("pad_y", 0.0))
+	var dx: float = absf(pad_x - spawn_pos.x)
+	var dy_down: float = maxf(0.0, spawn_pos.y - pad_y)
+	var dy_climb: float = maxf(0.0, pad_y - spawn_pos.y)
+
+	var obstacle_climb: float = 0.0
+	var obstacle_descent: float = 0.0
+	var obs_meta: Dictionary = level.get("obstacle_meta", {})
+	if not obs_meta.is_empty():
+		var pass_y: float = float(obs_meta.get("target_pass_y", pad_y + 200.0))
+		obstacle_climb = maxf(0.0, pass_y - spawn_pos.y)
+		obstacle_descent = maxf(0.0, pass_y - pad_y)
+	else:
+		obstacle_climb = float(level.get("elevation_span", 0.0)) * 0.25
+
+	var hover_throttle: float = clampf((gravity * REF_MASS) / REF_MAX_THRUST_UP, 0.0, 1.0)
+	var hover_burn_per_sec: float = hover_throttle * REF_BURN_UP
+
+	var est_cruise_sec: float = dx / 22.0
+	var est_climb_sec: float = (dy_climb + obstacle_climb) / 14.0
+	var est_descent_sec: float = (dy_down + obstacle_descent) / 10.0
+	var est_flight_sec: float = clampf(est_cruise_sec + est_climb_sec + est_descent_sec, 18.0, 95.0)
+
+	var vertical_fuel: float = est_flight_sec * hover_burn_per_sec + obstacle_climb * 0.045
+	var lateral_fuel: float = (dx / 28.0) * REF_BURN_LAT
+
+	# Account deterministically for the level's wind profile using the isolated wind RNG stream.
+	var wind_fuel: float = 0.0
+	var wind_mode: String = str(level.get("wind_mode", WindModel.MODE_CALM))
+	if wind_mode != WindModel.MODE_CALM:
+		var wm = WindModel.new()
+		wm.configure(wind_mode, int(level.get("seed", 0)), str(level.get("level_id", "")), level)
+		var prof: Dictionary = wm.get_profile_summary()
+		if wind_mode == WindModel.MODE_STEADY:
+			var steady_x: float = absf(float(prof["steady_wind_x"]))
+			wind_fuel = est_flight_sec * (steady_x / REF_MAX_THRUST_LAT) * REF_BURN_LAT
+		elif wind_mode == WindModel.MODE_LOCALIZED:
+			var local_x: float = absf(float(prof["local_base_x"])) + float(prof["local_gust_amp_x"]) * 0.5
+			var local_y: float = absf(float(prof["local_base_y"]))
+			var zone_r: float = float(level.get("wind_zone_radius", 200.0))
+			var coverage: float = clampf((zone_r * 2.0) / maxf(200.0, dx), 0.35, 1.0)
+			wind_fuel = (
+				est_flight_sec * (local_x / REF_MAX_THRUST_LAT) * REF_BURN_LAT * coverage
+				+ est_flight_sec * (local_y / REF_MAX_THRUST_UP) * REF_BURN_UP * coverage
+			)
+
+	var reserve_factor: float = 1.65
+	var difficulty: String = str(level.get("difficulty", "easy"))
+	if difficulty == "medium":
+		reserve_factor = 1.70
+	elif difficulty == "hard":
+		reserve_factor = 1.75
+
+	var raw_fuel: float = (vertical_fuel + lateral_fuel + wind_fuel) * reserve_factor
+	return snappedf(clampf(raw_fuel, MIN_INITIAL_FUEL, MAX_INITIAL_FUEL), 0.5)
 
 
 static func validate_level_invariants(level: Dictionary) -> Dictionary:
@@ -160,6 +232,10 @@ static func validate_level_invariants(level: Dictionary) -> Dictionary:
 			errors.append("Obstacle navigable vertical corridor %.1f is below 130.0 minimum." % (c_max_y - c_min_y))
 		if c_max_y > max_y - 20.0:
 			errors.append("Obstacle navigable corridor exceeds corridor ceiling.")
+
+	var init_fuel: float = float(level.get("initial_fuel", 0.0))
+	if init_fuel < MIN_INITIAL_FUEL or init_fuel > MAX_INITIAL_FUEL:
+		errors.append("Initial fuel %.1f is outside allowed range [%.1f, %.1f]." % [init_fuel, MIN_INITIAL_FUEL, MAX_INITIAL_FUEL])
 
 	return {
 		"ok": errors.is_empty(),

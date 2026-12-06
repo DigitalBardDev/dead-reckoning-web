@@ -31,6 +31,9 @@ func run_all() -> Dictionary:
 	_run_test("level_3_liftoff_safeguard_and_hazards", _test_level_3_liftoff_safeguard_and_hazards)
 	_run_test("level_3_takeoff_obstacle_landing_flow", _test_level_3_takeoff_obstacle_landing_flow)
 	_run_test("deterministic_xy_lidar_terrain_and_obstacles", _test_deterministic_xy_lidar_terrain_and_obstacles)
+	_run_test("deterministic_dynamic_fuel_scaling_and_verifier_parity", _test_deterministic_dynamic_fuel_scaling_and_verifier_parity)
+	_run_test("blind_autopilot_sensors_and_gate_navigation", _test_blind_autopilot_sensors_and_gate_navigation)
+	_run_test("manual_shift_hold_limiter_behavior", _test_manual_shift_hold_limiter_behavior)
 	_run_test("full_360_spin_in_flight_and_upright_landing", _test_full_360_spin_in_flight_and_upright_landing)
 	_run_test("score_verification_verified_and_mismatch", _test_score_verification_verified_and_mismatch)
 	_run_test("determinism_two_run_hash_check", _test_determinism_two_run_hash_check)
@@ -578,6 +581,112 @@ fn on_tick() {
 	var expected_up_gap: float = upper_bottom - (mid_gap_y + SimState.LANDER_HALF_HEIGHT)
 	_assert_near(float(lidar_gap["lidar_y"]), expected_down_gap, 1e-3, "lidar_y inside gate gap matches distance to lower pylon")
 	_assert_near(float(lidar_gap["lidar_up"]), expected_up_gap, 1e-3, "lidar_up inside gate gap matches distance to upper pylon")
+
+
+func _test_deterministic_dynamic_fuel_scaling_and_verifier_parity() -> void:
+	# Arrange & Act
+	var l1_a: Dictionary = LevelDefinitions.get_level("calibration", 1001)
+	var l1_b: Dictionary = LevelDefinitions.get_level("calibration", 1001)
+	var l2_def: Dictionary = LevelDefinitions.get_level("crosswind", 2025)
+	var l3_def: Dictionary = LevelDefinitions.get_level("takeoff_obstacle", 3037)
+
+	# Assert determinism & physics-informed scaling across levels
+	_assert_eq(l1_a["initial_fuel"], l1_b["initial_fuel"], "Same (level_id, seed) must produce identical initial_fuel")
+	_assert_true(float(l1_a["initial_fuel"]) >= LevelDefinitions.MIN_INITIAL_FUEL, "L1 initial_fuel >= MIN")
+	_assert_true(float(l2_def["initial_fuel"]) > float(l1_a["initial_fuel"]), "L2 (3g + crosswind) must scale higher initial_fuel than L1 (1g calm)")
+	_assert_true(float(l3_def["initial_fuel"]) > float(l1_a["initial_fuel"]), "L3 (takeoff + obstacle + localized wind) must scale higher initial_fuel than L1")
+
+	# Verify fuel varies deterministically across different seeds on Level 2 & Level 3
+	var seen_l2_fuels: Dictionary = {}
+	for s in range(1, 21):
+		var lvl: Dictionary = LevelDefinitions.get_level("crosswind", s)
+		seen_l2_fuels[lvl["initial_fuel"]] = true
+	_assert_true(seen_l2_fuels.size() >= 3, "Dynamic fuel should vary across seed-generated layouts/winds")
+
+	# Verify SimState initializes fuel from level["initial_fuel"] and ScoreVerifier returns VERIFIED on L2 (3g)
+	var runner = SimState.new()
+	_assert_true(runner.start("crosswind", 2025, StarterTemplate.LEVEL_2_STARTER)["ok"], "L2 dynamic fuel run start")
+	_assert_near(runner.initial_fuel, float(l2_def["initial_fuel"]), 1e-9, "SimState initial_fuel matches level config")
+	_assert_near(runner.fuel, float(l2_def["initial_fuel"]), 1e-9, "SimState starting fuel matches initial_fuel")
+
+	for _t in range(LevelDefinitions.MAX_TICKS + 1):
+		if runner.status != Scoring.STATUS_RUNNING:
+			break
+		runner.step_with_script()
+
+	var rec: Dictionary = runner.build_verification_record()
+	var ver: Dictionary = ScoreVerifier.verify_run(rec)
+	_assert_eq(rec["status"], Scoring.STATUS_LANDED, "L2 starter must LAND with dynamic fuel")
+	_assert_near(float(rec["initial_fuel"]), float(l2_def["initial_fuel"]), 1e-9, "Verification record carries dynamic initial_fuel")
+	_assert_eq(ver["verdict"], ScoreVerifier.RESULT_VERIFIED, "Dynamic-fuel run must verify as VERIFIED")
+
+
+func _test_blind_autopilot_sensors_and_gate_navigation() -> void:
+	# Arrange: Find a Level 3 gate seed and verify sensor readings on both Level 1 (open) and Level 3 (gate)
+	var l1: Dictionary = LevelDefinitions.get_level("calibration", 1001)
+	var l1_obs: Dictionary = SimState.sample_obstacle_sensor_aero(l1["spawn_pos"], float(l1["pad_x"]) - float(l1["spawn_pos"].x), l1)
+	_assert_near(float(l1_obs["obstacle_dist"]), SimState.LIDAR_MAX_RANGE, 1e-6, "L1 with no obstacles reports obstacle_dist=1000")
+	_assert_near(float(l1_obs["obstacle_gap_height"]), SimState.LIDAR_MAX_RANGE, 1e-6, "L1 reports wide-open obstacle_gap_height=1000")
+
+	var gate_seed: int = -1
+	for s in range(1, 50):
+		var cand: Dictionary = LevelDefinitions.get_level("takeoff_obstacle", s)
+		if str(cand["obstacle_meta"]["kind"]) == "gate":
+			gate_seed = s
+			break
+	_assert_true(gate_seed > 0, "Must locate a Level 3 gate seed")
+	if gate_seed <= 0:
+		return
+
+	var gate_lvl: Dictionary = LevelDefinitions.get_level("takeoff_obstacle", gate_seed)
+	var lower_obs: Dictionary = gate_lvl["obstacles"][0]
+	var upper_obs: Dictionary = gate_lvl["obstacles"][1]
+	var expected_gap_lo: float = float(lower_obs["center_y"]) + float(lower_obs["height"]) * 0.5
+	var expected_gap_hi: float = float(upper_obs["center_y"]) - float(upper_obs["height"]) * 0.5
+	var expected_gap_mid: float = (expected_gap_lo + expected_gap_hi) * 0.5
+
+	# Act 1: Sample telemetry at launch pad (facing right toward gate and target pad)
+	var runner = SimState.new()
+	_assert_true(runner.start("takeoff_obstacle", gate_seed, StarterTemplate.LEVEL_3_STARTER)["ok"], "Blind autopilot start on gate seed")
+	var tel0: Dictionary = runner._sample_telemetry()
+
+	# Assert 1: Blind sensor fields match exact geometry
+	_assert_near(float(tel0["lidar_down"]), float(tel0["lidar_y"]), 1e-9, "lidar_down must equal lidar_y")
+	_assert_near(float(tel0["dy_to_pad"]), float(gate_lvl["pad_y"]) - float(tel0["pos_y"]), 1e-6, "dy_to_pad signed vertical delta")
+	_assert_true(float(tel0["obstacle_dist"]) > 0.0 and float(tel0["obstacle_dist"]) < 900.0, "Gate obstacle must be detected ahead from launch pad")
+	_assert_near(float(tel0["obstacle_gap_height"]), expected_gap_hi - expected_gap_lo, 1e-3, "obstacle_gap_height matches gate vertical gap")
+	_assert_near(float(tel0["obstacle_gap_y"]), expected_gap_mid, 1e-3, "obstacle_gap_y matches gate gap center")
+	_assert_near(float(tel0["obstacle_gap_dy"]), expected_gap_mid - float(tel0["pos_y"]), 1e-3, "obstacle_gap_dy signed delta to gap center")
+
+	# Act 2: Fly completely blind using LEVEL_3_STARTER (only sensors, zero hardcoded coordinates)
+	for _t in range(LevelDefinitions.MAX_TICKS + 1):
+		if runner.status != Scoring.STATUS_RUNNING:
+			break
+		runner.step_with_script()
+	var summary: Dictionary = runner.get_summary()
+	var ver: Dictionary = ScoreVerifier.verify_run(runner.build_verification_record())
+
+	# Assert 2: Blind autopilot clears liftoff, threads the gate with 0% damage, lands, and verifies as VERIFIED
+	_assert_eq(summary["liftoff_state"], Scoring.LIFTOFF_CLEARED, "Blind autopilot must clear liftoff")
+	_assert_eq(summary["status"], Scoring.STATUS_LANDED, "Blind autopilot must LAND on gate seed %d" % gate_seed)
+	_assert_near(float(summary["hull_damage"]), 0.0, 1e-9, "Blind autopilot must thread gate with 0% hull damage")
+	_assert_eq(ver["verdict"], ScoreVerifier.RESULT_VERIFIED, "Blind autopilot run must verify as VERIFIED")
+
+
+func _test_manual_shift_hold_limiter_behavior() -> void:
+	# Arrange & Act: Hold SHIFT -> 25% limiter; release SHIFT -> immediate 100% restore
+	var held: Dictionary = ThrusterCommand.from_manual_inputs(true, true, false, true, false, true)
+	var released: Dictionary = ThrusterCommand.from_manual_inputs(true, true, false, true, false, false)
+
+	# Assert
+	_assert_near(float(held["up"]), 0.25, 1e-9, "Holding SHIFT limits up thrust to 25%")
+	_assert_near(float(held["left"]), 0.25, 1e-9, "Holding SHIFT limits left thrust to 25%")
+	_assert_near(float(held["cw"]), 0.25, 1e-9, "Holding SHIFT limits cw thrust to 25%")
+	_assert_near(float(held["right"]), 0.0, 1e-9, "Unpressed thruster stays 0.0 while holding SHIFT")
+
+	_assert_near(float(released["up"]), 1.0, 1e-9, "Releasing SHIFT immediately restores 100% up thrust")
+	_assert_near(float(released["left"]), 1.0, 1e-9, "Releasing SHIFT immediately restores 100% left thrust")
+	_assert_near(float(released["cw"]), 1.0, 1e-9, "Releasing SHIFT immediately restores 100% cw thrust")
 
 
 func _test_full_360_spin_in_flight_and_upright_landing() -> void:

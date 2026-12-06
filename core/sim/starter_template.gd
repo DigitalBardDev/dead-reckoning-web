@@ -89,57 +89,52 @@ fn on_tick() {
 }
 """
 
-const LEVEL_3_STARTER: String = """# Dead Reckoning — Level 3 Starter Autopilot (Lidar Obstacle Avoidance)
-# Uses lidar_x (forward X clearance), lidar_y (downward Y clearance), and lidar_up (overhead clearance)
-let climbed = false
-
+const LEVEL_3_STARTER: String = """# Dead Reckoning — Level 3 Blind-Sensor Starter Autopilot
+# Uses obstacle_dist, obstacle_gap_dy, lidar_x, lidar_down, lidar_up, dx_to_pad, dy_to_pad
 fn on_tick() {
 	let abs_dx = abs(dx_to_pad)
-	let cruise_y = pad_y + 245.0
-
-	if pos_y >= pad_y + 165.0 {
-		climbed = true
-	}
-
 	let target_vy = -2.4
 	let target_vx = 0.0
 
-	if not climbed {
-		# Phase 1: Vertical liftoff and initial climb clear of the launch pad
-		target_vy = clamp((cruise_y - pos_y) * 0.35, -8.0, 34.0)
-		target_vx = 0.0
-	} elif abs_dx > 36.0 {
-		# Phase 2: Lidar-guided obstacle traversal (gate or spire) toward target pad
-		target_vy = clamp((cruise_y - pos_y) * 0.45, -14.0, 16.0)
-		let max_vx = 42.0
-		if abs_dx < 110.0 {
-			max_vx = 16.0
-		}
-		target_vx = clamp(dx_to_pad * 0.34, -max_vx, max_vx)
+	if obstacle_dist < 999.0 {
+		# Phase 1 & 2: Blind obstacle/gate alignment and traversal using sensor gap telemetry
+		target_vy = clamp(obstacle_gap_dy * 0.42, -14.0, 32.0)
 
-		# Forward X lidar detects an obstacle wall ahead: brake horizontally and maneuver vertically
-		if lidar_x < 145.0 {
-			target_vx = clamp(dx_to_pad * 0.10, -8.0, 8.0)
-			if lidar_up > 120.0 {
-				target_vy = 20.0
-			} else {
-				target_vy = -12.0
+		if abs(obstacle_gap_dy) < 28.0 and lidar_x > 65.0 {
+			let max_vx = 40.0
+			if abs_dx < 110.0 {
+				max_vx = 16.0
 			}
+			target_vx = clamp(dx_to_pad * 0.34, -max_vx, max_vx)
+		} else {
+			# Brake horizontally while aligning vertically with the detected gap
+			target_vx = clamp(dx_to_pad * 0.06, -4.0, 4.0)
 		}
 
-		# Maintain vertical safety margins with Y-axis lidars
-		if lidar_y < 52.0 {
+		if lidar_down < 40.0 and obstacle_dist < 180.0 {
 			target_vy = max(target_vy, 12.0)
 		}
-		if lidar_up < 38.0 {
+		if lidar_up < 32.0 {
 			target_vy = min(target_vy, -10.0)
 		}
+	} elif abs_dx > 36.0 {
+		# Clear of obstacle: traverse toward landing pad while keeping terrain clearance
+		let max_vx = 36.0
+		if abs_dx < 100.0 {
+			max_vx = 14.0
+		}
+		target_vx = clamp(dx_to_pad * 0.32, -max_vx, max_vx)
+		let desired_dy = -110.0
+		target_vy = clamp((dy_to_pad - desired_dy) * -0.25, -14.0, 14.0)
+		if lidar_down < 60.0 {
+			target_vy = max(target_vy, 12.0)
+		}
 	} else {
-		# Phase 3: Aligned over target pad -> controlled descent using lidar_y
+		# Phase 3: Aligned over target pad -> controlled descent using lidar_down
 		target_vx = clamp(dx_to_pad * 0.28, -8.0, 8.0)
-		if lidar_y > 85.0 {
+		if lidar_down > 85.0 {
 			target_vy = -26.0
-		} elif lidar_y > 22.0 {
+		} elif lidar_down > 22.0 {
 			target_vy = -9.0
 		} else {
 			target_vy = -2.4

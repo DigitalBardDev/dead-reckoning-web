@@ -23,6 +23,7 @@ func run_all(tree_root: Window = null) -> Dictionary:
 	_run_test("level_3_starter_clears_both_gate_and_spire_verified", _test_level_3_starter_clears_both_gate_and_spire_verified)
 	_run_test("camera_full_level_framing_editor_open_and_closed", func(): _test_camera_full_level_framing_editor_open_and_closed(tree_root))
 	_run_test("offscreen_pad_arrow_visibility_and_clamping", _test_offscreen_pad_arrow_visibility_and_clamping)
+	_run_test("debug_terminal_preserves_early_flight_logs", func(): _test_debug_terminal_preserves_early_flight_logs(tree_root))
 	_run_test("web_bridge_qa_contract_and_negative_paths", _test_web_bridge_qa_contract_and_negative_paths)
 	_run_test("main_ui_mounts_wires_qa_bridge_and_verifies_run", func(): _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root))
 
@@ -203,6 +204,47 @@ func _test_offscreen_pad_arrow_visibility_and_clamping() -> void:
 	_assert_true(pos_ul.x >= 20.0 and pos_ul.x <= vp.x - 20.0 and pos_ul.y >= 20.0 and pos_ul.y <= vp.y - 20.0, "Upper-left arrow must clamp inside viewport")
 
 	_assert_true(not on_screen["visible"], "Arrow must be hidden when landing pad is visible on-screen")
+
+
+func _test_debug_terminal_preserves_early_flight_logs(tree_root: Window) -> void:
+	# Arrange: Script emits 1 debug() entry every tick for 200 ticks (exceeding the legacy 64-line cap)
+	var ui: Control = MainUiScene.instantiate()
+	_assert_true(ui != null, "MainUi must instantiate for debug log retention test")
+	if ui == null:
+		return
+	if tree_root != null:
+		tree_root.add_child(ui)
+
+	var debug_script: String = """
+fn on_tick() {
+	debug("flight_tick", tick)
+	let hover_up = (-gravity * mass) / max_thrust_up
+	set_thrust(hover_up, 0.0, 0.0, 0.0, 0.0)
+}
+"""
+	var bridge = ui.get_web_bridge()
+	var ctrl: Node2D = ui.get_simulation_controller()
+	_assert_true(bridge.qa_load_script(debug_script)["ok"], "Debug retention script should compile")
+	_assert_true(bridge.qa_start_run("calibration", 1001, "autopilot")["ok"], "Debug retention run should start")
+
+	# Act: Step 200 ticks
+	for _t in range(200):
+		if not ctrl.is_running():
+			break
+		ctrl.step_one_tick()
+
+	var lines: Array[String] = ui.get_console_lines()
+	var joined: String = "\n".join(lines)
+
+	# Assert: Early-flight debug output from tick 0 AND tick 199 are both retained in the expanded buffer
+	_assert_true(lines.size() >= 200, "Expanded debug console must retain >= 200 lines (got %d)" % lines.size())
+	_assert_true(joined.contains("[DBG T0 "), "Early-flight tick 0 debug() output must be preserved")
+	_assert_true(joined.contains("[DBG T199 "), "Late-flight tick 199 debug() output must be present")
+	_assert_true(ui.CONSOLE_RING_CAPACITY >= 512, "Console buffer capacity must be expanded well past 64")
+
+	if tree_root != null:
+		tree_root.remove_child(ui)
+	ui.free()
 
 
 func _test_web_bridge_qa_contract_and_negative_paths() -> void:

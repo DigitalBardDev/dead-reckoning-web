@@ -7,6 +7,7 @@ const SimController = preload("res://core/sim/simulation_controller.gd")
 const ScoreVerifier = preload("res://core/sim/score_verifier.gd")
 const StarterTemplate = preload("res://core/sim/starter_template.gd")
 const ThrusterCommand = preload("res://core/sim/thruster_command.gd")
+const PersonalBests = preload("res://core/sim/personal_bests.gd")
 const MainUiScene = preload("res://scenes/ui/main_ui.tscn")
 
 # Independent blind-sensor autopilot for Level 4 (distinct from LEVEL_4_STARTER):
@@ -406,13 +407,17 @@ func _test_compile_guard_rejects_disallowed_calls_and_syntax_errors() -> bool:
 
 
 func _test_ui_console_ring_buffer_level4_logs_and_shift_limiter(tree_root: Window) -> bool:
-	# Arrange: Mount MainUi into SceneTree
+	# Arrange: Mount MainUi into SceneTree with isolated personal-bests file
+	var tmp_pb: String = "user://test_tier3_level4_pb.json"
+	if FileAccess.file_exists(tmp_pb):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_pb))
 	var ui: Control = MainUiScene.instantiate()
 	_assert_true(ui != null, "MainUi scene must instantiate for Tier 3 UI check")
 	if ui == null:
 		return true
 	if tree_root != null:
 		tree_root.add_child(ui)
+	ui.set_personal_bests_path(tmp_pb)
 
 	var bridge = ui.get_web_bridge()
 	var ctrl: Node2D = ui.get_simulation_controller()
@@ -448,6 +453,24 @@ func _test_ui_console_ring_buffer_level4_logs_and_shift_limiter(tree_root: Windo
 	_assert_true(joined.contains("[DBG T0 "), "Early-flight tick 0 debug() entry must be retained after full Level 4 run")
 	_assert_true(joined.contains("[DBG T2000 "), "Mid/late-flight tick 2000 debug() entry must be retained")
 
+	# Verify full hash, copyable receipt, inline verification proof, and persisted Level 4 PB
+	var copied_receipt: String = ui.copy_last_run_receipt()
+	var modal_state: Dictionary = ui.get_summary_modal_state()
+	var expected_hash: String = str(summary["run_hash"])
+	_assert_eq(str(modal_state["full_hash"]), expected_hash, "Level 4 modal must display full 64-char run_hash")
+	_assert_true(copied_receipt.contains("run_hash: " + expected_hash), "Level 4 copied receipt must include full run_hash")
+	_assert_true(
+		str(modal_state["verify_details"]).contains("VERIFIED") and str(modal_state["verify_details"]).contains("%d ticks" % int(summary["tick"])),
+		"Level 4 inline verification proof must display VERIFIED and tick count"
+	)
+	_assert_eq(str(modal_state["feedback_text"]), "Receipt copied to clipboard", "Level 4 Copy Receipt must show clipboard confirmation")
+
+	var reloaded_pb = PersonalBests.new(tmp_pb)
+	var saved_l4_pb: Dictionary = reloaded_pb.get_seed_best("triple_gate", "autopilot", 4049)
+	_assert_eq(int(saved_l4_pb.get("best_score", -1)), int(summary["score"]), "Persisted Level 4 seed PB score must match verified run")
+	_assert_eq(str(saved_l4_pb.get("run_hash", "")), expected_hash, "Persisted Level 4 seed PB run_hash must match verified run")
+	_assert_true(bool(saved_l4_pb.get("verified", false)), "Persisted Level 4 seed PB must record verified=true")
+
 	# Act 2: Verify SHIFT hold-to-limit 25% manual thrust behavior on Level 4 via SimulationController
 	var manual_start: Dictionary = bridge.qa_start_run("triple_gate", 4049, "manual")
 	_assert_true(manual_start["ok"], "Manual Level 4 run must start cleanly")
@@ -481,4 +504,6 @@ func _test_ui_console_ring_buffer_level4_logs_and_shift_limiter(tree_root: Windo
 	if tree_root != null:
 		tree_root.remove_child(ui)
 	ui.free()
+	if FileAccess.file_exists(tmp_pb):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_pb))
 	return true

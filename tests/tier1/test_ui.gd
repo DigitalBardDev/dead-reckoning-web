@@ -7,6 +7,8 @@ const SimState = preload("res://core/sim/simulation_state.gd")
 const Scoring = preload("res://core/sim/scoring.gd")
 const ScoreVerifier = preload("res://core/sim/score_verifier.gd")
 const WebBridgeScript = preload("res://core/sim/web_bridge.gd")
+const RunReceipt = preload("res://core/sim/run_receipt.gd")
+const PersonalBests = preload("res://core/sim/personal_bests.gd")
 const GameCameraScript = preload("res://scenes/ui/game_camera.gd")
 const LevelBaseScript = preload("res://scenes/levels/level_base.gd")
 
@@ -25,6 +27,9 @@ func run_all(tree_root: Window = null) -> Dictionary:
 	_run_test("offscreen_pad_arrow_visibility_and_clamping", _test_offscreen_pad_arrow_visibility_and_clamping)
 	_run_test("debug_terminal_preserves_early_flight_logs", func(): _test_debug_terminal_preserves_early_flight_logs(tree_root))
 	_run_test("web_bridge_qa_contract_and_negative_paths", _test_web_bridge_qa_contract_and_negative_paths)
+	_run_test("run_receipt_formatting_parsing_and_negative_paths", _test_run_receipt_formatting_parsing_and_negative_paths)
+	_run_test("personal_bests_save_load_ranking_and_corrupt_recovery", _test_personal_bests_save_load_ranking_and_corrupt_recovery)
+	_run_test("main_ui_receipt_copy_inline_verify_load_and_pb", func(): _test_main_ui_receipt_copy_inline_verify_load_and_pb(tree_root))
 	_run_test("main_ui_mounts_wires_qa_bridge_and_verifies_run", func(): _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root))
 
 	return {
@@ -277,8 +282,236 @@ func _test_web_bridge_qa_contract_and_negative_paths() -> void:
 		_assert_eq(int(parsed["score"]), 912, "Parsed QA JSON score")
 
 
+func _remove_user_file(user_path: String) -> void:
+	if FileAccess.file_exists(user_path):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(user_path))
+
+
+func _test_run_receipt_formatting_parsing_and_negative_paths() -> void:
+	# Arrange
+	var full_hash: String = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	var summary: Dictionary = {
+		"level_id": "triple_gate",
+		"seed": 4049,
+		"mode": "autopilot",
+		"status": Scoring.STATUS_LANDED,
+		"display_status": "LANDED",
+		"tick": 3809,
+		"fuel_remaining": 179.4,
+		"initial_fuel": 252.0,
+		"hull_damage": 0.0,
+		"score": 650,
+		"run_hash": full_hash,
+	}
+	var verified_dict: Dictionary = {
+		"verdict": ScoreVerifier.RESULT_VERIFIED,
+		"verified": true,
+		"reasons": [],
+		"reported": {"status": "LANDED", "score": 650, "tick": 3809, "run_hash": full_hash},
+		"replayed": {"status": "LANDED", "score": 650, "tick": 3809, "run_hash": full_hash},
+	}
+	var mismatch_dict: Dictionary = {
+		"verdict": ScoreVerifier.RESULT_MISMATCH,
+		"verified": false,
+		"reasons": ["Score mismatch: reported 999, replayed 650."],
+		"reported": {"status": "LANDED", "score": 999, "tick": 3809, "run_hash": full_hash},
+		"replayed": {"status": "LANDED", "score": 650, "tick": 3809, "run_hash": full_hash},
+	}
+
+	# Act
+	var receipt: String = RunReceipt.format_receipt(summary, verified_dict)
+	var parsed_receipt: Dictionary = RunReceipt.parse_receipt_or_seed(receipt, "calibration")
+	var parsed_compact: Dictionary = RunReceipt.parse_receipt_or_seed("level_4:4049", "calibration")
+	var parsed_seed_only: Dictionary = RunReceipt.parse_receipt_or_seed("2025", "crosswind")
+	var parsed_kv: Dictionary = RunReceipt.parse_receipt_or_seed("level_id=takeoff_obstacle seed=3037 mode=manual", "calibration")
+	var proof_ok: String = RunReceipt.format_verification_proof(verified_dict, summary)
+	var proof_bad: String = RunReceipt.format_verification_proof(mismatch_dict, summary)
+	var proof_pending: String = RunReceipt.format_verification_proof({}, summary)
+
+	# Negative paths
+	var bad_empty: Dictionary = RunReceipt.parse_receipt_or_seed("   ", "calibration")
+	var bad_level: Dictionary = RunReceipt.parse_receipt_or_seed("unknown_level:123", "calibration")
+	var bad_seed_oob: Dictionary = RunReceipt.parse_receipt_or_seed("triple_gate:9999999", "calibration")
+	var bad_seed_alpha: Dictionary = RunReceipt.parse_receipt_or_seed("triple_gate:abc", "calibration")
+
+	# Assert
+	_assert_true(receipt.contains("run_hash: " + full_hash), "Receipt must include full 64-char run_hash without truncation")
+	_assert_true(receipt.contains("level_id: triple_gate"), "Receipt must include level_id")
+	_assert_true(receipt.contains("seed: 4049"), "Receipt must include seed")
+	_assert_true(receipt.contains("ticks: 3809"), "Receipt must include tick count")
+	_assert_true(receipt.contains("fuel: 179.40 / 252.00"), "Receipt must include fuel remaining and initial fuel")
+	_assert_true(receipt.contains("hull_damage: 0.00%"), "Receipt must include hull damage")
+	_assert_true(receipt.contains("score: 650 / 1000"), "Receipt must include score")
+	_assert_true(receipt.contains("verification: VERIFIED"), "Receipt must include verification status")
+
+	_assert_true(parsed_receipt["ok"], "Full receipt must round-trip parse cleanly")
+	_assert_eq(parsed_receipt["level_id"], "triple_gate", "Parsed receipt level_id")
+	_assert_eq(int(parsed_receipt["seed"]), 4049, "Parsed receipt seed")
+	_assert_eq(parsed_receipt["mode"], "autopilot", "Parsed receipt mode")
+	_assert_eq(parsed_receipt["run_hash"], full_hash, "Parsed receipt preserves full run_hash")
+
+	_assert_true(parsed_compact["ok"], "Compact level:seed alias must parse cleanly")
+	_assert_eq(parsed_compact["level_id"], "triple_gate", "Alias level_4 resolves to triple_gate")
+	_assert_eq(int(parsed_compact["seed"]), 4049, "Compact seed parsed")
+
+	_assert_true(parsed_seed_only["ok"], "Bare numeric seed must parse with fallback level")
+	_assert_eq(parsed_seed_only["level_id"], "crosswind", "Bare seed uses fallback level")
+	_assert_eq(int(parsed_seed_only["seed"]), 2025, "Bare seed value")
+
+	_assert_true(parsed_kv["ok"], "Inline key=value receipt string must parse")
+	_assert_eq(parsed_kv["level_id"], "takeoff_obstacle", "Inline level_id parsed")
+	_assert_eq(int(parsed_kv["seed"]), 3037, "Inline seed parsed")
+	_assert_eq(parsed_kv["mode"], "manual", "Inline mode parsed")
+
+	_assert_true(proof_ok.contains("VERIFIED") and proof_ok.contains("3809 ticks"), "Inline proof must display VERIFIED and re-verified tick count")
+	_assert_true(proof_bad.contains("MISMATCH") and proof_bad.contains("Score mismatch"), "Inline mismatch proof must display MISMATCH and reason")
+	_assert_true(proof_pending.contains("PENDING"), "Empty verification dict must format as PENDING")
+
+	_assert_true(not bad_empty["ok"], "Empty input must fail parse")
+	_assert_true(not bad_level["ok"], "Unknown level must fail parse")
+	_assert_true(not bad_seed_oob["ok"], "Out-of-range seed must fail parse")
+	_assert_true(not bad_seed_alpha["ok"], "Non-numeric seed must fail parse")
+
+
+func _test_personal_bests_save_load_ranking_and_corrupt_recovery() -> void:
+	# Arrange: Isolated temp file under user://
+	var tmp_path: String = "user://test_tier1_personal_bests_isolated.json"
+	_remove_user_file(tmp_path)
+
+	# Act 1: Missing file -> clean empty default store
+	var store_empty = PersonalBests.new(tmp_path)
+	_assert_true(not store_empty.was_recovered_from_corrupt_file(), "Missing PB file must not flag corruption")
+	_assert_true(store_empty.get_level_mode_best("triple_gate", "autopilot").is_empty(), "Missing PB file returns empty best")
+
+	# Act 2: Non-landed run must NOT be recorded
+	var crashed: Dictionary = store_empty.record_run({
+		"level_id": "triple_gate", "mode": "autopilot", "seed": 4049,
+		"status": Scoring.STATUS_DESTROYED, "score": 0, "tick": 500,
+		"fuel_remaining": 100.0, "initial_fuel": 252.0, "hull_damage": 100.0, "run_hash": "dead",
+	})
+	_assert_true(not bool(crashed["recorded"]), "DESTROYED run must not record as personal best")
+
+	# Act 3: Record landed run, verify ranking & persistence across fresh reload
+	var base_run: Dictionary = {
+		"level_id": "triple_gate", "mode": "autopilot", "seed": 4049,
+		"status": Scoring.STATUS_LANDED, "score": 650, "tick": 3809,
+		"fuel_remaining": 179.4, "initial_fuel": 252.0, "hull_damage": 0.0, "run_hash": "aaaa",
+	}
+	var r1: Dictionary = store_empty.record_run(base_run, {"verdict": "VERIFIED"})
+	var worse_run: Dictionary = base_run.duplicate()
+	worse_run["score"] = 610
+	var r_worse: Dictionary = store_empty.record_run(worse_run, {"verdict": "VERIFIED"})
+	var faster_tie: Dictionary = base_run.duplicate()
+	faster_tie["tick"] = 3500
+	faster_tie["run_hash"] = "bbbb"
+	var r_tie: Dictionary = store_empty.record_run(faster_tie, {"verdict": "VERIFIED"})
+
+	var store_reloaded = PersonalBests.new(tmp_path)
+	var loaded_lm: Dictionary = store_reloaded.get_level_mode_best("triple_gate", "autopilot")
+	var loaded_seed: Dictionary = store_reloaded.get_seed_best("triple_gate", "autopilot", 4049)
+
+	_assert_true(bool(r1["is_new_level_best"]) and bool(r1["is_new_seed_best"]), "Initial landed run must set level and seed PB")
+	_assert_true(not bool(r_worse["recorded"]), "Lower score must not overwrite PB")
+	_assert_true(bool(r_tie["is_new_level_best"]), "Equal score with fewer ticks must beat existing PB")
+	_assert_eq(int(loaded_lm.get("best_score", -1)), 650, "Reloaded PB score must persist")
+	_assert_eq(int(loaded_lm.get("fewest_ticks", -1)), 3500, "Reloaded PB fewest_ticks must persist")
+	_assert_eq(str(loaded_seed.get("run_hash", "")), "bbbb", "Reloaded seed PB run_hash must persist")
+	_assert_true(bool(loaded_lm.get("verified", false)), "Reloaded PB verified status must persist")
+
+	# Act 4: Corrupt JSON recovery
+	var f_bad: FileAccess = FileAccess.open(tmp_path, FileAccess.WRITE)
+	f_bad.store_string("{corrupt json !!!")
+	f_bad.close()
+	var store_corrupt = PersonalBests.new(tmp_path)
+	_assert_true(store_corrupt.was_recovered_from_corrupt_file(), "Invalid JSON must trigger safe recovery")
+	_assert_true(store_corrupt.get_level_mode_best("triple_gate", "autopilot").is_empty(), "Corrupt JSON must yield safe empty PB store")
+
+	# Act 5: Schema mismatch recovery
+	var f_schema: FileAccess = FileAccess.open(tmp_path, FileAccess.WRITE)
+	f_schema.store_string(JSON.stringify({"schema_version": 999, "by_level_mode": {}, "by_seed": {}}))
+	f_schema.close()
+	var store_schema = PersonalBests.new(tmp_path)
+	_assert_true(store_schema.was_recovered_from_corrupt_file(), "Unsupported schema version must recover safely")
+
+	# Teardown
+	_remove_user_file(tmp_path)
+
+
+func _test_main_ui_receipt_copy_inline_verify_load_and_pb(tree_root: Window) -> void:
+	# Arrange: Mount MainUi with isolated PB file
+	var tmp_pb: String = "user://test_tier1_main_ui_pb.json"
+	_remove_user_file(tmp_pb)
+
+	var ui: Control = MainUiScene.instantiate()
+	_assert_true(ui != null, "MainUi must instantiate for receipt and PB test")
+	if ui == null:
+		return
+	if tree_root != null:
+		tree_root.add_child(ui)
+	ui.set_personal_bests_path(tmp_pb)
+
+	var bridge = ui.get_web_bridge()
+	var ctrl: Node2D = ui.get_simulation_controller()
+	_assert_true(bridge.qa_load_script(StarterTemplate.LEVEL_1_STARTER)["ok"], "L1 starter compiles")
+	_assert_true(bridge.qa_start_run("calibration", 1001, "autopilot")["ok"], "L1 run starts")
+
+	# Act 1: Run Level 1 to LANDED
+	for _t in range(LevelDefinitions.MAX_TICKS + 1):
+		if not ctrl.is_running():
+			break
+		ctrl.step_one_tick()
+
+	var summary: Dictionary = ctrl.get_run_summary()
+	var expected_hash: String = str(summary["run_hash"])
+	var expected_ticks: int = int(summary["tick"])
+	var modal_after_finish: Dictionary = ui.get_summary_modal_state()
+
+	# Act 2: Trigger inline Verify Score and Copy Receipt
+	var inline_ver: Dictionary = ui.verify_last_run_inline()
+	var copied_receipt: String = ui.copy_last_run_receipt()
+	var modal_after_copy: Dictionary = ui.get_summary_modal_state()
+
+	# Act 3: Load shared challenge receipt & invalid receipt
+	var load_l4: Dictionary = ui.load_receipt_or_seed_text("triple_gate:4049")
+	var cfg_after_l4: Dictionary = ctrl.get_level_config()
+	var load_roundtrip: Dictionary = ui.load_receipt_or_seed_text(copied_receipt)
+	var cfg_after_rt: Dictionary = ctrl.get_level_config()
+	var load_invalid: Dictionary = ui.load_receipt_or_seed_text("invalid_level:abc")
+
+	# Assert
+	_assert_true(bool(modal_after_finish["visible"]), "Summary modal must appear on run finish")
+	_assert_eq(str(modal_after_finish["full_hash"]), expected_hash, "Summary modal must display full 64-char run_hash without truncation")
+	_assert_eq(expected_hash.length(), 64, "SHA-256 run_hash must be 64 hex chars")
+	_assert_eq(str(inline_ver["verdict"]), ScoreVerifier.RESULT_VERIFIED, "Inline Verify Score must return VERIFIED")
+	_assert_true(
+		str(modal_after_copy["verify_details"]).contains("VERIFIED") and str(modal_after_copy["verify_details"]).contains("%d ticks" % expected_ticks),
+		"Inline verification details must display VERIFIED and exact re-verified tick count inside modal"
+	)
+	_assert_eq(str(modal_after_copy["feedback_text"]), "Receipt copied to clipboard", "Copy Receipt must show inline clipboard feedback")
+	_assert_true(copied_receipt.contains("run_hash: " + expected_hash), "Copied receipt must contain full run_hash")
+	_assert_true(copied_receipt.contains("verification: VERIFIED"), "Copied receipt must contain verification status")
+	_assert_true(str(modal_after_finish["pb_text"]).contains("NEW LEVEL PERSONAL BEST"), "First landed run must report new personal best in modal")
+	_assert_true(ui.get_personal_best_label_text().contains("VERIFIED"), "Left-pane PB label must surface verified personal best")
+
+	_assert_true(load_l4["ok"], "Loading 'triple_gate:4049' must succeed")
+	_assert_eq(str(cfg_after_l4["level_id"]), "triple_gate", "Loading challenge switches level to triple_gate")
+	_assert_eq(int(cfg_after_l4["seed"]), 4049, "Loading challenge sets seed to 4049")
+	_assert_true(load_roundtrip["ok"], "Loading full copied receipt must succeed")
+	_assert_eq(str(cfg_after_rt["level_id"]), "calibration", "Loading full receipt restores calibration level")
+	_assert_eq(int(cfg_after_rt["seed"]), 1001, "Loading full receipt restores seed 1001")
+	_assert_true(not load_invalid["ok"], "Malformed receipt input must be rejected cleanly")
+
+	# Teardown
+	if tree_root != null:
+		tree_root.remove_child(ui)
+	ui.free()
+	_remove_user_file(tmp_pb)
+
+
 func _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root: Window) -> void:
 	# Arrange & Act
+	var tmp_pb: String = "user://test_tier1_qa_bridge_pb.json"
+	_remove_user_file(tmp_pb)
 	var ui: Control = MainUiScene.instantiate()
 	_assert_true(ui != null, "MainUi scene must instantiate")
 	if ui == null:
@@ -286,6 +519,7 @@ func _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root: Window) ->
 
 	if tree_root != null:
 		tree_root.add_child(ui)
+	ui.set_personal_bests_path(tmp_pb)
 
 	var bridge = ui.get_web_bridge()
 	var ctrl: Node2D = ui.get_simulation_controller()
@@ -334,3 +568,4 @@ func _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root: Window) ->
 	if tree_root != null:
 		tree_root.remove_child(ui)
 	ui.free()
+	_remove_user_file(tmp_pb)

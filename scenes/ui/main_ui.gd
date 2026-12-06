@@ -5,6 +5,8 @@ const Scoring = preload("res://core/sim/scoring.gd")
 const SimControllerScript = preload("res://core/sim/simulation_controller.gd")
 const StarterTemplate = preload("res://core/sim/starter_template.gd")
 const WebBridgeScript = preload("res://core/sim/web_bridge.gd")
+const RunReceipt = preload("res://core/sim/run_receipt.gd")
+const PersonalBests = preload("res://core/sim/personal_bests.gd")
 const DslHighlighterScript = preload("res://scenes/ui/dsl_syntax_highlighter.gd")
 const GameCameraScript = preload("res://scenes/ui/game_camera.gd")
 const LevelBaseScript = preload("res://scenes/levels/level_base.gd")
@@ -16,6 +18,7 @@ const CLEAR_LINE_BG := Color(0.0, 0.0, 0.0, 0.0)
 var _sim_controller: Node2D = null
 var _camera: Camera2D = null
 var _web_bridge = WebBridgeScript.new()
+var _personal_bests = PersonalBests.new()
 var _seed_rng := RandomNumberGenerator.new()
 
 var _level_ids: PackedStringArray = LevelDefinitions.get_all_level_ids()
@@ -29,6 +32,8 @@ var _console_lines: Array[String] = []
 var _highlighted_error_lines: Array[int] = []
 var _last_seen_debug_seq: int = 0
 var _last_summary: Dictionary = {}
+var _last_verification: Dictionary = {}
+var _last_copied_receipt: String = ""
 
 # UI node references
 var _toggle_pane_btn: Button
@@ -48,6 +53,10 @@ var _seed_spin: SpinBox
 var _default_seed_btn: Button
 var _randomize_seed_btn: Button
 var _mode_select: OptionButton
+var _receipt_input: LineEdit
+var _load_receipt_btn: Button
+var _paste_receipt_btn: Button
+var _pb_label: Label
 var _code_edit: CodeEdit
 var _console_output: TextEdit
 
@@ -62,7 +71,12 @@ var _summary_modal: PanelContainer
 var _summary_status_label: Label
 var _summary_score_label: Label
 var _summary_verify_label: Label
+var _summary_verify_details_label: Label
+var _summary_pb_label: Label
+var _summary_hash_field: LineEdit
 var _summary_breakdown_label: Label
+var _summary_feedback_label: Label
+var _summary_copy_receipt_btn: Button
 var _summary_next_btn: Button
 
 
@@ -138,6 +152,34 @@ func get_pad_indicator_state() -> Dictionary:
 
 func get_console_lines() -> Array[String]:
 	return _console_lines.duplicate()
+
+
+func get_personal_bests():
+	return _personal_bests
+
+
+func set_personal_bests_path(store_path: String) -> void:
+	_personal_bests = PersonalBests.new(store_path)
+	_refresh_personal_best_label()
+
+
+func get_personal_best_label_text() -> String:
+	return _pb_label.text if _pb_label != null else ""
+
+
+func get_summary_modal_state() -> Dictionary:
+	return {
+		"visible": _summary_modal.visible if _summary_modal != null else false,
+		"status_text": _summary_status_label.text if _summary_status_label != null else "",
+		"score_text": _summary_score_label.text if _summary_score_label != null else "",
+		"verify_badge": _summary_verify_label.text if _summary_verify_label != null else "",
+		"verify_details": _summary_verify_details_label.text if _summary_verify_details_label != null else "",
+		"pb_text": _summary_pb_label.text if _summary_pb_label != null else "",
+		"full_hash": _summary_hash_field.text if _summary_hash_field != null else "",
+		"breakdown_text": _summary_breakdown_label.text if _summary_breakdown_label != null else "",
+		"feedback_text": _summary_feedback_label.text if _summary_feedback_label != null else "",
+		"last_copied_receipt": _last_copied_receipt,
+	}
 
 
 func reframe_level_for_viewport(viewport_size: Vector2 = Vector2.ZERO) -> Dictionary:
@@ -290,6 +332,35 @@ func _build_ui() -> void:
 	_mode_select.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	seed_mode_row.add_child(_mode_select)
 
+	# Paste / Load Shared Receipt or Seed Row
+	var receipt_row := HBoxContainer.new()
+	receipt_row.add_theme_constant_override("separation", 6)
+	left_vbox.add_child(receipt_row)
+
+	_receipt_input = LineEdit.new()
+	_receipt_input.name = "ReceiptSeedInput"
+	_receipt_input.placeholder_text = "Paste receipt or level:seed (e.g. triple_gate:4049)"
+	_receipt_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	receipt_row.add_child(_receipt_input)
+
+	_load_receipt_btn = Button.new()
+	_load_receipt_btn.name = "LoadReceiptBtn"
+	_load_receipt_btn.text = "Load"
+	receipt_row.add_child(_load_receipt_btn)
+
+	_paste_receipt_btn = Button.new()
+	_paste_receipt_btn.name = "PasteReceiptBtn"
+	_paste_receipt_btn.text = "Paste Receipt"
+	receipt_row.add_child(_paste_receipt_btn)
+
+	# Compact Local Personal Best Indicator
+	_pb_label = Label.new()
+	_pb_label.name = "PersonalBestLabel"
+	_pb_label.clip_text = true
+	_pb_label.modulate = Color(0.76, 0.90, 0.82, 1.0)
+	_pb_label.text = _personal_bests.format_best_summary(_current_level_id, _current_mode, _current_seed)
+	left_vbox.add_child(_pb_label)
+
 	# Editor Utility Buttons
 	var editor_tools := HBoxContainer.new()
 	editor_tools.add_theme_constant_override("separation", 6)
@@ -434,14 +505,14 @@ func _build_summary_modal(parent_node: Control) -> void:
 	_summary_modal.anchor_top = 0.5
 	_summary_modal.anchor_right = 0.5
 	_summary_modal.anchor_bottom = 0.5
-	_summary_modal.offset_left = -225.0
-	_summary_modal.offset_top = -185.0
-	_summary_modal.offset_right = 225.0
-	_summary_modal.offset_bottom = 185.0
+	_summary_modal.offset_left = -265.0
+	_summary_modal.offset_top = -235.0
+	_summary_modal.offset_right = 265.0
+	_summary_modal.offset_bottom = 235.0
 	parent_node.add_child(_summary_modal)
 
 	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 8)
+	vbox.add_theme_constant_override("separation", 6)
 	_summary_modal.add_child(vbox)
 
 	_summary_status_label = Label.new()
@@ -456,12 +527,47 @@ func _build_summary_modal(parent_node: Control) -> void:
 
 	_summary_verify_label = Label.new()
 	_summary_verify_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_summary_verify_label.text = "Verification: PENDING"
+	_summary_verify_label.text = "Score Verification: PENDING"
 	vbox.add_child(_summary_verify_label)
+
+	_summary_verify_details_label = Label.new()
+	_summary_verify_details_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_summary_verify_details_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_summary_verify_details_label.modulate = Color(0.84, 0.90, 0.96, 1.0)
+	_summary_verify_details_label.text = ""
+	vbox.add_child(_summary_verify_details_label)
+
+	_summary_pb_label = Label.new()
+	_summary_pb_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_summary_pb_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_summary_pb_label.modulate = Color(0.95, 0.86, 0.45, 1.0)
+	_summary_pb_label.text = ""
+	vbox.add_child(_summary_pb_label)
+
+	var hash_row := HBoxContainer.new()
+	hash_row.add_theme_constant_override("separation", 6)
+	vbox.add_child(hash_row)
+
+	var hash_lbl := Label.new()
+	hash_lbl.text = "Run Hash:"
+	hash_row.add_child(hash_lbl)
+
+	_summary_hash_field = LineEdit.new()
+	_summary_hash_field.name = "SummaryFullHashField"
+	_summary_hash_field.editable = false
+	_summary_hash_field.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_summary_hash_field.text = ""
+	hash_row.add_child(_summary_hash_field)
 
 	_summary_breakdown_label = Label.new()
 	_summary_breakdown_label.text = ""
 	vbox.add_child(_summary_breakdown_label)
+
+	_summary_feedback_label = Label.new()
+	_summary_feedback_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_summary_feedback_label.modulate = Color(0.42, 0.95, 0.65, 1.0)
+	_summary_feedback_label.text = ""
+	vbox.add_child(_summary_feedback_label)
 
 	var btn_row := HBoxContainer.new()
 	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -469,9 +575,16 @@ func _build_summary_modal(parent_node: Control) -> void:
 	vbox.add_child(btn_row)
 
 	var verify_btn := Button.new()
+	verify_btn.name = "VerifyScoreBtn"
 	verify_btn.text = "Verify Score"
 	verify_btn.pressed.connect(_on_verify_score_pressed)
 	btn_row.add_child(verify_btn)
+
+	_summary_copy_receipt_btn = Button.new()
+	_summary_copy_receipt_btn.name = "CopyReceiptBtn"
+	_summary_copy_receipt_btn.text = "Copy Receipt"
+	_summary_copy_receipt_btn.pressed.connect(_on_copy_receipt_pressed)
+	btn_row.add_child(_summary_copy_receipt_btn)
 
 	var retry_btn := Button.new()
 	retry_btn.text = "Retry Seed"
@@ -503,6 +616,9 @@ func _wire_signals() -> void:
 	_default_seed_btn.pressed.connect(_on_default_seed_pressed)
 	_randomize_seed_btn.pressed.connect(_on_randomize_seed_pressed)
 	_mode_select.item_selected.connect(_on_mode_selected)
+	_load_receipt_btn.pressed.connect(_on_load_receipt_pressed)
+	_paste_receipt_btn.pressed.connect(_on_paste_receipt_pressed)
+	_receipt_input.text_submitted.connect(func(txt: String): load_receipt_or_seed_text(txt))
 
 	_sim_controller.telemetry_updated.connect(_on_telemetry_updated)
 	_sim_controller.run_finished.connect(_on_run_finished)
@@ -521,9 +637,7 @@ func _configure_web_bridge() -> void:
 
 
 func _qa_verify_score() -> Dictionary:
-	var verdict: Dictionary = _sim_controller.verify_last_run()
-	_update_verification_badge(verdict)
-	return verdict
+	return verify_last_run_inline()
 
 
 func _qa_load_script(src: String) -> Dictionary:
@@ -552,6 +666,7 @@ func _qa_start_run(level_id: String, seed_val: int, mode: String) -> Dictionary:
 	_current_mode = mode if (mode == SimControllerScript.MODE_MANUAL or mode == SimControllerScript.MODE_AUTOPILOT) else SimControllerScript.MODE_AUTOPILOT
 	_mode_select.select(0 if _current_mode == SimControllerScript.MODE_MANUAL else 1)
 	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
+	_refresh_personal_best_label()
 	return _start_active_run()
 
 
@@ -584,6 +699,7 @@ func _on_level_selected(index: int) -> void:
 
 func _on_seed_changed(val: float) -> void:
 	_current_seed = int(val)
+	_refresh_personal_best_label()
 	if not _sim_controller.is_running():
 		_preview_current_selection()
 
@@ -603,6 +719,62 @@ func _on_randomize_seed_pressed() -> void:
 func _on_mode_selected(index: int) -> void:
 	_current_mode = SimControllerScript.MODE_MANUAL if index == 0 else SimControllerScript.MODE_AUTOPILOT
 	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
+	_refresh_personal_best_label()
+
+
+func _on_load_receipt_pressed() -> void:
+	if _receipt_input == null:
+		return
+	load_receipt_or_seed_text(_receipt_input.text)
+
+
+func _on_paste_receipt_pressed() -> void:
+	_web_bridge.request_paste(Callable(self, "_on_receipt_pasted"))
+
+
+func _on_receipt_pasted(pasted: String) -> void:
+	if _receipt_input != null:
+		_receipt_input.text = pasted.strip_edges()
+	load_receipt_or_seed_text(pasted)
+
+
+func load_receipt_or_seed_text(raw_text: String) -> Dictionary:
+	var parsed: Dictionary = RunReceipt.parse_receipt_or_seed(raw_text, _current_level_id)
+	if not parsed["ok"]:
+		var err_msg: String = str(parsed.get("error", "Invalid receipt or seed."))
+		_push_console("[RECEIPT] %s" % err_msg)
+		return parsed
+
+	var target_level: String = str(parsed["level_id"])
+	var target_seed: int = int(parsed["seed"])
+	var target_mode: String = str(parsed.get("mode", ""))
+
+	var idx: int = _level_ids.find(target_level)
+	if idx >= 0:
+		_current_level_id = target_level
+		if _level_select != null:
+			_level_select.select(idx)
+
+	_current_seed = target_seed
+	if _seed_spin != null:
+		_seed_spin.set_value_no_signal(_current_seed)
+
+	if target_mode == SimControllerScript.MODE_MANUAL or target_mode == SimControllerScript.MODE_AUTOPILOT:
+		_current_mode = target_mode
+		if _mode_select != null:
+			_mode_select.select(0 if _current_mode == SimControllerScript.MODE_MANUAL else 1)
+
+	if _receipt_input != null:
+		_receipt_input.text = "%s:%d" % [_current_level_id, _current_seed]
+
+	_preview_current_selection()
+	_push_console("[RECEIPT] Loaded %s seed %d (%s) from %s." % [
+		_current_level_id,
+		_current_seed,
+		_current_mode,
+		str(parsed.get("source_kind", "input")),
+	])
+	return parsed
 
 
 func _on_load_template_pressed() -> void:
@@ -702,7 +874,13 @@ func _on_next_level_pressed() -> void:
 func _preview_current_selection() -> void:
 	_sim_controller.preview_level(_current_level_id, _current_seed, _current_mode)
 	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
+	_refresh_personal_best_label()
 	_frame_full_level(true)
+
+
+func _refresh_personal_best_label() -> void:
+	if _pb_label != null and _personal_bests != null:
+		_pb_label.text = _personal_bests.format_best_summary(_current_level_id, _current_mode, _current_seed)
 
 
 func _snap_camera() -> void:
@@ -828,30 +1006,47 @@ func _on_run_finished(summary: Dictionary) -> void:
 			_summary_status_label.modulate = Color(0.98, 0.35, 0.35, 1.0)
 
 	var ver: Dictionary = summary.get("verification", {})
+	_last_verification = ver.duplicate(true)
 	_update_verification_badge(ver)
 
-	var hash_short: String = str(summary.get("run_hash", "")).substr(0, 12)
+	var pb_res: Dictionary = _personal_bests.record_run(_last_summary, _last_verification)
+	_refresh_personal_best_label()
+	_update_summary_pb_label(pb_res)
+
+	var full_hash: String = str(summary.get("run_hash", summary.get("hash", "")))
+	var ticks: int = int(summary.get("tick", 0))
+	var elapsed_sec: float = float(ticks) / 60.0
+	var fuel_rem: float = float(summary.get("fuel_remaining", summary.get("fuel", 0.0)))
+	var init_fuel: float = float(summary.get("initial_fuel", 100.0))
+
 	_summary_score_label.text = "Score: %d / 1000" % final_score
+	if _summary_hash_field != null:
+		_summary_hash_field.text = full_hash
+	if _summary_feedback_label != null:
+		_summary_feedback_label.text = ""
 	_summary_breakdown_label.text = (
-		"Level: %s\n"
-		+ "Seed: %d  |  Mode: %s  |  Ticks: %d\n"
-		+ "Run Hash: %s...\n"
+		"Level: %s (%s)\n"
+		+ "Seed: %d  |  Mode: %s  |  Ticks: %d (%.2fs)\n"
+		+ "Fuel: %.2f / %.2f  |  Hull Damage: %.2f%%\n"
 		+ "----------------------------------------\n"
 		+ "Precision Bonus:   +%6.1f / 400\n"
 		+ "Fuel Efficiency:   +%6.1f / 350\n"
 		+ "Completion Time:   +%6.1f / 250\n"
-		+ "Hull Damage (%.1f%%): -%6.1f\n"
+		+ "Hull Damage Penalty: -%5.1f\n"
 		+ "Final Score:        %6d"
 	) % [
 		str(summary.get("level_name", _current_level_id)),
+		str(summary.get("level_id", _current_level_id)),
 		int(summary.get("seed", _current_seed)),
 		str(summary.get("mode", _current_mode)),
-		int(summary.get("tick", 0)),
-		hash_short,
+		ticks,
+		elapsed_sec,
+		fuel_rem,
+		init_fuel,
+		float(summary.get("hull_damage", 0.0)),
 		float(bd.get("precision_pts", 0.0)),
 		float(bd.get("fuel_pts", 0.0)),
 		float(bd.get("time_pts", 0.0)),
-		float(summary.get("hull_damage", 0.0)),
 		float(bd.get("damage_penalty", 0.0)),
 		final_score,
 	]
@@ -864,14 +1059,65 @@ func _on_run_finished(summary: Dictionary) -> void:
 		final_score,
 		str(ver.get("verdict", "UNVERIFIED")),
 		int(summary.get("seed", _current_seed)),
-		int(summary.get("tick", 0)),
+		ticks,
 	])
 
 
+func _update_summary_pb_label(pb_res: Dictionary) -> void:
+	if _summary_pb_label == null:
+		return
+	var lvl_id: String = str(_last_summary.get("level_id", _current_level_id))
+	var mode_id: String = str(_last_summary.get("mode", _current_mode))
+	var seed_id: int = int(_last_summary.get("seed", _current_seed))
+	var pb_text: String = _personal_bests.format_best_summary(lvl_id, mode_id, seed_id)
+	if bool(pb_res.get("is_new_level_best", false)):
+		_summary_pb_label.text = "NEW LEVEL PERSONAL BEST!  " + pb_text
+		_summary_pb_label.modulate = Color(0.98, 0.88, 0.35, 1.0)
+	elif bool(pb_res.get("is_new_seed_best", false)):
+		_summary_pb_label.text = "NEW SEED PERSONAL BEST!  " + pb_text
+		_summary_pb_label.modulate = Color(0.45, 0.95, 0.65, 1.0)
+	else:
+		_summary_pb_label.text = pb_text
+		_summary_pb_label.modulate = Color(0.76, 0.88, 0.82, 1.0)
+
+
+func _on_copy_receipt_pressed() -> void:
+	copy_last_run_receipt()
+
+
+func copy_last_run_receipt() -> String:
+	var summary: Dictionary = _last_summary if not _last_summary.is_empty() else _sim_controller.get_run_summary()
+	var ver: Dictionary = _last_verification if not _last_verification.is_empty() else _sim_controller.get_last_verification()
+	var receipt: String = RunReceipt.format_receipt(summary, ver)
+	_last_copied_receipt = receipt
+	if DisplayServer.get_name() != "headless":
+		DisplayServer.clipboard_set(receipt)
+	if OS.has_feature("web"):
+		_web_bridge.copy_text(receipt)
+	if _summary_feedback_label != null:
+		_summary_feedback_label.text = "Receipt copied to clipboard"
+	_push_console("[RECEIPT] Receipt copied to clipboard (level=%s, seed=%d)." % [
+		str(summary.get("level_id", _current_level_id)),
+		int(summary.get("seed", _current_seed)),
+	])
+	return receipt
+
+
 func _on_verify_score_pressed() -> void:
+	verify_last_run_inline()
+
+
+func verify_last_run_inline() -> Dictionary:
 	var verdict: Dictionary = _sim_controller.verify_last_run()
+	_last_verification = verdict.duplicate(true)
 	_update_verification_badge(verdict)
-	_push_console("[VERIFY] %s" % str(verdict.get("verdict", "MISMATCH")))
+	if not _last_summary.is_empty():
+		var pb_res: Dictionary = _personal_bests.record_run(_last_summary, _last_verification)
+		_refresh_personal_best_label()
+		_update_summary_pb_label(pb_res)
+	var proof_line: String = RunReceipt.format_verification_proof(verdict, _last_summary)
+	_push_console("[VERIFY] %s" % proof_line)
+	return verdict
 
 
 func _update_verification_badge(verdict: Dictionary) -> void:
@@ -887,6 +1133,8 @@ func _update_verification_badge(verdict: Dictionary) -> void:
 	else:
 		_summary_verify_label.text = "Score Verification: PENDING"
 		_summary_verify_label.modulate = Color(0.80, 0.85, 0.92, 1.0)
+	if _summary_verify_details_label != null:
+		_summary_verify_details_label.text = RunReceipt.format_verification_proof(verdict, _last_summary)
 
 
 func _highlight_error_line(one_based_line: int) -> void:

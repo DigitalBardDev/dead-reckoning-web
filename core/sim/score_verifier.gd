@@ -91,6 +91,7 @@ static func verify_run(report: Dictionary) -> Dictionary:
 		"score": int(replayed["score"]),
 		"tick": int(replayed["tick"]),
 		"run_hash": str(replayed["run_hash"]),
+		"initial_fuel": float(replayed["initial_fuel"]),
 		"fuel_remaining": float(replayed["fuel_remaining"]),
 		"hull_damage": float(replayed["hull_damage"]),
 	}
@@ -103,6 +104,18 @@ static func verify_run(report: Dictionary) -> Dictionary:
 		reasons.append("Tick mismatch: reported %d, replayed %d." % [reported_tick, replayed_summary["tick"]])
 	if replayed_summary["run_hash"] != reported_hash:
 		reasons.append("Run hash mismatch: reported '%s', replayed '%s'." % [reported_hash, replayed_summary["run_hash"]])
+	if report.has("fuel_remaining"):
+		var reported_fuel: float = float(report["fuel_remaining"])
+		if absf(replayed_summary["fuel_remaining"] - reported_fuel) > 1e-4:
+			reasons.append("Fuel mismatch: reported %.4f, replayed %.4f." % [reported_fuel, replayed_summary["fuel_remaining"]])
+	elif report.has("fuel"):
+		var reported_fuel_alt: float = float(report["fuel"])
+		if absf(replayed_summary["fuel_remaining"] - reported_fuel_alt) > 1e-4:
+			reasons.append("Fuel mismatch: reported %.4f, replayed %.4f." % [reported_fuel_alt, replayed_summary["fuel_remaining"]])
+	if report.has("initial_fuel"):
+		var reported_init_fuel: float = float(report["initial_fuel"])
+		if absf(replayed_summary["initial_fuel"] - reported_init_fuel) > 1e-4:
+			reasons.append("Initial fuel mismatch: reported %.4f, replayed %.4f." % [reported_init_fuel, replayed_summary["initial_fuel"]])
 
 	var verdict: String = RESULT_VERIFIED if reasons.is_empty() else RESULT_MISMATCH
 	return _build_result(verdict, reasons, reported_summary, replayed_summary)

@@ -20,5 +20,7 @@ plan.md
 Thumbs.db
 *.import
 *.translation
+*.tmp
 test-results/
 playwright-report/
+*.tmp

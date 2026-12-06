@@ -246,8 +246,9 @@ func _build_obstacle(obs: Dictionary) -> void:
 	col.shape = rect
 	body.add_child(col)
 
+	var is_vgate: bool = str(obs.get("gate_kind", "horizontal")) == "vertical"
 	var visual := Polygon2D.new()
-	visual.color = Color(0.76, 0.24, 0.20, 1.0)
+	visual.color = Color(0.84, 0.42, 0.16, 1.0) if is_vgate else Color(0.76, 0.24, 0.20, 1.0)
 	visual.polygon = PackedVector2Array([
 		Vector2(-ow * 0.5, -oh * 0.5),
 		Vector2(ow * 0.5, -oh * 0.5),
@@ -258,7 +259,7 @@ func _build_obstacle(obs: Dictionary) -> void:
 
 	var border := Line2D.new()
 	border.width = 2.0
-	border.default_color = Color(0.98, 0.62, 0.28, 1.0)
+	border.default_color = Color(1.0, 0.82, 0.32, 1.0) if is_vgate else Color(0.98, 0.62, 0.28, 1.0)
 	border.closed = true
 	border.add_point(Vector2(-ow * 0.5, -oh * 0.5))
 	border.add_point(Vector2(ow * 0.5, -oh * 0.5))

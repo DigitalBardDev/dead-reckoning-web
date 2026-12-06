@@ -1,7 +1,7 @@
 extends SceneTree
 
 # Computes the exact headless baseline for Level 1 (default seed 1001) and verifies Level 3 (default seed 3037)
-# using the same SimulationController + StarterTemplate + ScoreVerifier as the Web build.
+# and Level 4 (default seed 4049) using the same SimulationController + StarterTemplate + ScoreVerifier as the Web build.
 # Writes JSON to res://build/headless_baseline.json for Tier 3 Playwright parity verification.
 
 const LevelDefinitions = preload("res://core/sim/level_definitions.gd")
@@ -37,6 +37,21 @@ func _process(_delta: float) -> bool:
 		quit(1)
 		return true
 
+	var l4_seed: int = LevelDefinitions.get_default_seed("triple_gate")
+	var l4_summary: Dictionary = _run_controller_baseline("triple_gate", l4_seed, StarterTemplate.LEVEL_4_STARTER)
+	if l4_summary.is_empty():
+		quit(1)
+		return true
+
+	if str(l4_summary["liftoff_state"]) != Scoring.LIFTOFF_CLEARED:
+		printerr("[BASELINE] FAIL: Level 4 baseline did not reach LIFTOFF_CLEARED.")
+		quit(1)
+		return true
+	if float(l4_summary["hull_damage"]) > 0.0:
+		printerr("[BASELINE] FAIL: Level 4 baseline hull_damage=%.2f exceeded 0.0" % float(l4_summary["hull_damage"]))
+		quit(1)
+		return true
+
 	var payload: Dictionary = {
 		"level_id": "calibration",
 		"seed": l1_seed,
@@ -65,6 +80,21 @@ func _process(_delta: float) -> bool:
 			"score": int(l3_summary["score"]),
 			"run_hash": str(l3_summary["run_hash"]),
 			"verification_verdict": str(l3_summary["verification"]["verdict"]),
+		},
+		"level4_baseline": {
+			"level_id": "triple_gate",
+			"seed": l4_seed,
+			"mode": "autopilot",
+			"script": StarterTemplate.LEVEL_4_STARTER,
+			"status": str(l4_summary["status"]),
+			"display_status": str(l4_summary["display_status"]),
+			"liftoff_state": str(l4_summary["liftoff_state"]),
+			"wind_zone": str(l4_summary["wind_zone"]),
+			"tick": int(l4_summary["tick"]),
+			"score": int(l4_summary["score"]),
+			"hull_damage": float(l4_summary["hull_damage"]),
+			"run_hash": str(l4_summary["run_hash"]),
+			"verification_verdict": str(l4_summary["verification"]["verdict"]),
 		},
 	}
 
@@ -95,6 +125,17 @@ func _process(_delta: float) -> bool:
 		payload["level3_baseline"]["tick"],
 		payload["level3_baseline"]["score"],
 		payload["level3_baseline"]["verification_verdict"],
+	])
+	print("[BASELINE] PASS L4: level=%s seed=%d status=%s liftoff=%s wind_zone=%s tick=%d dmg=%.2f score=%d verify=%s" % [
+		payload["level4_baseline"]["level_id"],
+		payload["level4_baseline"]["seed"],
+		payload["level4_baseline"]["status"],
+		payload["level4_baseline"]["liftoff_state"],
+		payload["level4_baseline"]["wind_zone"],
+		payload["level4_baseline"]["tick"],
+		payload["level4_baseline"]["hull_damage"],
+		payload["level4_baseline"]["score"],
+		payload["level4_baseline"]["verification_verdict"],
 	])
 	quit(0)
 	return true

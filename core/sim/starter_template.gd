@@ -125,7 +125,7 @@ fn on_tick() {
 		}
 		target_vx = clamp(dx_to_pad * 0.32, -max_vx, max_vx)
 		let desired_dy = -110.0
-		target_vy = clamp((dy_to_pad - desired_dy) * -0.25, -14.0, 14.0)
+		target_vy = clamp((dy_to_pad - desired_dy) * 0.25, -14.0, 14.0)
 		if lidar_down < 60.0 {
 			target_vy = max(target_vy, 12.0)
 		}
@@ -158,11 +158,90 @@ fn on_tick() {
 """
 
 
+const LEVEL_4_STARTER: String = """# Dead Reckoning — Level 4 Triple-Gate Starter Autopilot
+# Navigates 1 vertical gate (vgate_dist, vgate_dx) + 2 horizontal gates (obstacle_dist, obstacle_gap_dy)
+# and lands on the target pad using blind flight and lidar/gap sensors only.
+fn on_tick() {
+	let abs_dx = abs(dx_to_pad)
+	let target_vy = -2.6
+	let target_vx = 0.0
+
+	if vgate_dist < 999.0 {
+		# Phase 1: Align horizontally with overhead vertical gate aperture and climb briskly through
+		target_vx = clamp(vgate_dx * 0.55, -20.0, 20.0)
+		if abs(vgate_dx) < 22.0 {
+			target_vy = 34.0
+		} elif vgate_dist < 50.0 {
+			target_vy = 2.0
+		} else {
+			target_vy = 16.0
+		}
+	} elif obstacle_dist < 999.0 {
+		# Phase 2: Sequential horizontal gates (Gate 2 -> Gate 3) using obstacle gap telemetry
+		target_vy = clamp(obstacle_gap_dy * 0.52, -26.0, 32.0)
+
+		if abs(obstacle_gap_dy) < 28.0 and lidar_x > 55.0 {
+			let max_vx = 52.0
+			if obstacle_dist < 85.0 {
+				max_vx = 38.0
+			}
+			target_vx = clamp(dx_to_pad * 0.42, -max_vx, max_vx)
+		} elif obstacle_dist < 155.0 or lidar_x < 105.0 {
+			target_vx = clamp(dx_to_pad * 0.05, -4.0, 4.0)
+		} else {
+			target_vx = clamp(dx_to_pad * 0.24, -26.0, 26.0)
+		}
+
+		if lidar_down < 36.0 {
+			target_vy = max(target_vy, 14.0)
+		}
+		if lidar_up < 32.0 {
+			target_vy = min(target_vy, -12.0)
+		}
+	} elif abs_dx > 36.0 {
+		# Phase 3a: Cleared all 3 gates -> smooth braking approach to target landing pad
+		target_vx = clamp(dx_to_pad * 0.24, -44.0, 44.0)
+		let desired_dy = -85.0
+		target_vy = clamp((dy_to_pad - desired_dy) * 0.28, -22.0, 16.0)
+		if lidar_down < 50.0 {
+			target_vy = max(target_vy, 12.0)
+		}
+	} else {
+		# Phase 3b: Final controlled descent onto target landing pad
+		target_vx = clamp(dx_to_pad * 0.30, -9.0, 9.0)
+		if lidar_down > 75.0 {
+			target_vy = -24.0
+		} elif lidar_down > 25.0 {
+			target_vy = -9.5
+		} else {
+			target_vy = -2.4
+		}
+	}
+
+	let hover_up = (-gravity * mass - wind_y) / max_thrust_up
+	let up_cmd = clamp(hover_up + (target_vy - vy) * 0.30, 0.0, 1.0)
+
+	let lat_accel = (target_vx - vx) * 2.15 - (wind_x / mass)
+	let lat_cmd = (lat_accel * mass) / max_thrust_lat
+	let right_cmd = clamp(lat_cmd, 0.0, 1.0)
+	let left_cmd = clamp(-lat_cmd, 0.0, 1.0)
+
+	let rot_cmd = (-angle * 0.10) - (angular_vel * 0.05)
+	let cw_cmd = clamp(rot_cmd, 0.0, 1.0)
+	let ccw_cmd = clamp(-rot_cmd, 0.0, 1.0)
+
+	set_thrust(up_cmd, left_cmd, right_cmd, cw_cmd, ccw_cmd)
+}
+"""
+
+
 static func get_template_for_level(level_id: String) -> String:
 	match level_id:
 		"crosswind", "medium":
 			return LEVEL_2_STARTER
 		"takeoff_obstacle", "hard", "turbulence":
 			return LEVEL_3_STARTER
+		"triple_gate", "level_4", "gauntlet":
+			return LEVEL_4_STARTER
 		_:
 			return LEVEL_1_STARTER

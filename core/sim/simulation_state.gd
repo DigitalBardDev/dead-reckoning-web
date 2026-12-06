@@ -101,6 +101,7 @@ static func build_telemetry(
 
 	var lidar_vals: Dictionary = lidar if not lidar.is_empty() else sample_axis_lidar_aero(aero_pos, dx_to_pad, level)
 	var obs_vals: Dictionary = sample_obstacle_sensor_aero(aero_pos, dx_to_pad, level)
+	var vgate_vals: Dictionary = sample_vgate_sensor_aero(aero_pos, level)
 	var lidar_down_val: float = clampf(float(lidar_vals.get("lidar_down", lidar_vals["lidar_y"])), 0.0, LIDAR_MAX_RANGE)
 
 	return {
@@ -133,6 +134,9 @@ static func build_telemetry(
 		"obstacle_gap_dy": float(obs_vals["obstacle_gap_dy"]),
 		"obstacle_gap_height": clampf(float(obs_vals["obstacle_gap_height"]), 0.0, LIDAR_MAX_RANGE),
 		"obstacle_gap_y": float(obs_vals["obstacle_gap_y"]),
+		"vgate_dist": clampf(float(vgate_vals["vgate_dist"]), 0.0, LIDAR_MAX_RANGE),
+		"vgate_dx": float(vgate_vals["vgate_dx"]),
+		"vgate_width": clampf(float(vgate_vals["vgate_width"]), 0.0, LIDAR_MAX_RANGE),
 		"mass": MASS,
 		"max_thrust_up": MAX_THRUST_UP,
 		"max_thrust_lat": MAX_THRUST_LAT,
@@ -307,6 +311,9 @@ static func sample_obstacle_sensor_aero(aero_pos: Vector2, dx_to_pad: float, lev
 	var found: bool = false
 
 	for obs in obstacles:
+		var gkind: String = str(obs.get("gate_kind", "horizontal"))
+		if gkind == "vertical" or gkind == "vertical_wall":
+			continue
 		var cx: float = float(obs["center_x"])
 		var ohw: float = float(obs["width"]) * 0.5
 		var o_left: float = cx - ohw
@@ -342,6 +349,9 @@ static func sample_obstacle_sensor_aero(aero_pos: Vector2, dx_to_pad: float, lev
 	# Collect vertical obstacle intervals belonging to the nearest upcoming obstacle column.
 	var blocked: Array[Vector2] = []
 	for obs in obstacles:
+		var gkind: String = str(obs.get("gate_kind", "horizontal"))
+		if gkind == "vertical" or gkind == "vertical_wall":
+			continue
 		var cx: float = float(obs["center_x"])
 		if absf(cx - nearest_col_x) <= 24.0:
 			var cy: float = float(obs["center_y"])
@@ -388,6 +398,50 @@ static func sample_obstacle_sensor_aero(aero_pos: Vector2, dx_to_pad: float, lev
 		"obstacle_gap_dy": safe_pass_y - aero_pos.y,
 		"obstacle_gap_height": clampf(best_h, 0.0, LIDAR_MAX_RANGE),
 		"obstacle_gap_y": safe_pass_y,
+	}
+
+
+static func sample_vgate_sensor_aero(aero_pos: Vector2, level: Dictionary) -> Dictionary:
+	var obstacles: Array = level.get("obstacles", [])
+	var shelves: Array[Dictionary] = []
+	for obs in obstacles:
+		if str(obs.get("gate_kind", "")) == "vertical":
+			shelves.append(obs)
+	if shelves.size() < 2:
+		return {
+			"vgate_dist": LIDAR_MAX_RANGE,
+			"vgate_dx": 0.0,
+			"vgate_width": LIDAR_MAX_RANGE,
+		}
+
+	shelves.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["center_x"]) < float(b["center_x"]))
+	var left_shelf: Dictionary = shelves[0]
+	var right_shelf: Dictionary = shelves[1]
+	var ap_left: float = float(left_shelf["center_x"]) + float(left_shelf["width"]) * 0.5
+	var ap_right: float = float(right_shelf["center_x"]) - float(right_shelf["width"]) * 0.5
+	var shelf_cy: float = float(left_shelf["center_y"])
+	var shelf_hh: float = float(left_shelf["height"]) * 0.5
+	var shelf_bottom: float = shelf_cy - shelf_hh
+	var shelf_top: float = shelf_cy + shelf_hh
+
+	# Once the lander's bottom hull clears above the vertical gate shelves (with safety margin), gate is cleared.
+	var foot_y: float = aero_pos.y - LANDER_HALF_HEIGHT
+	var nose_y: float = aero_pos.y + LANDER_HALF_HEIGHT
+	var right_outer: float = float(right_shelf["center_x"]) + float(right_shelf["width"]) * 0.5
+	if foot_y > (shelf_top + 16.0) or (aero_pos.x - LANDER_HALF_WIDTH) > (right_outer + 16.0):
+		return {
+			"vgate_dist": LIDAR_MAX_RANGE,
+			"vgate_dx": 0.0,
+			"vgate_width": LIDAR_MAX_RANGE,
+		}
+
+	var ap_center_x: float = (ap_left + ap_right) * 0.5
+	var ap_width: float = maxf(0.0, ap_right - ap_left)
+	var v_dist: float = maxf(0.0, shelf_bottom - nose_y)
+	return {
+		"vgate_dist": clampf(v_dist, 0.0, LIDAR_MAX_RANGE),
+		"vgate_dx": ap_center_x - aero_pos.x,
+		"vgate_width": clampf(ap_width, 0.0, LIDAR_MAX_RANGE),
 	}
 
 

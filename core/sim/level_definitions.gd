@@ -6,6 +6,7 @@ const LEVEL_ORDER: PackedStringArray = [
 	"calibration",
 	"crosswind",
 	"takeoff_obstacle",
+	"triple_gate",
 ]
 
 const LEVEL_ALIASES: Dictionary = {
@@ -13,16 +14,19 @@ const LEVEL_ALIASES: Dictionary = {
 	"medium": "crosswind",
 	"hard": "takeoff_obstacle",
 	"turbulence": "takeoff_obstacle",
+	"level_4": "triple_gate",
+	"gauntlet": "triple_gate",
 }
 
 const DEFAULT_SEEDS: Dictionary = {
 	"calibration": 1001,
 	"crosswind": 2025,
 	"takeoff_obstacle": 3037,
+	"triple_gate": 4049,
 }
 
 # Configured 1g reference scaling aligned with the 18,000 N main thruster (mass 1,000 kg).
-# Level 1 = 1g (3.72), Level 2 = 3g (11.16), Level 3 = 1.5g (5.58).
+# Level 1 = 1g (3.72), Level 2 = 3g (11.16), Level 3 & 4 = 1.5g (5.58).
 const GRAVITY_1G: float = 3.72
 const MAX_TICKS: int = 7200
 const LANDER_HALF_WIDTH_REF: float = 16.0
@@ -32,7 +36,7 @@ const CORRIDOR_MAX_X: float = 800.0
 const CORRIDOR_MIN_Y: float = -120.0
 const CORRIDOR_MAX_Y: float = 700.0
 const MIN_INITIAL_FUEL: float = 80.0
-const MAX_INITIAL_FUEL: float = 220.0
+const MAX_INITIAL_FUEL: float = 260.0
 const REF_MASS: float = 1000.0
 const REF_MAX_THRUST_UP: float = 18000.0
 const REF_MAX_THRUST_LAT: float = 4500.0
@@ -78,6 +82,8 @@ static func get_level(level_id: String, run_seed: int = -1) -> Dictionary:
 			level = _build_level_2(effective_seed, layout_rng)
 		"takeoff_obstacle":
 			level = _build_level_3(effective_seed, layout_rng)
+		"triple_gate":
+			level = _build_level_4(effective_seed, layout_rng)
 		_:
 			return {}
 
@@ -96,13 +102,28 @@ static func compute_initial_fuel(level: Dictionary) -> float:
 
 	var obstacle_climb: float = 0.0
 	var obstacle_descent: float = 0.0
-	var obs_meta: Dictionary = level.get("obstacle_meta", {})
-	if not obs_meta.is_empty():
-		var pass_y: float = float(obs_meta.get("target_pass_y", pad_y + 200.0))
-		obstacle_climb = maxf(0.0, pass_y - spawn_pos.y)
-		obstacle_descent = maxf(0.0, pass_y - pad_y)
+	var gates: Array = level.get("gates", [])
+	if not gates.is_empty():
+		var cur_y: float = spawn_pos.y
+		for g in gates:
+			var gy: float = float(g.get("target_y", cur_y))
+			if gy > cur_y:
+				obstacle_climb += (gy - cur_y)
+			else:
+				obstacle_descent += (cur_y - gy)
+			cur_y = gy
+		if cur_y > pad_y:
+			obstacle_descent += (cur_y - pad_y)
+		else:
+			obstacle_climb += (pad_y - cur_y)
 	else:
-		obstacle_climb = float(level.get("elevation_span", 0.0)) * 0.25
+		var obs_meta: Dictionary = level.get("obstacle_meta", {})
+		if not obs_meta.is_empty():
+			var pass_y: float = float(obs_meta.get("target_pass_y", pad_y + 200.0))
+			obstacle_climb = maxf(0.0, pass_y - spawn_pos.y)
+			obstacle_descent = maxf(0.0, pass_y - pad_y)
+		else:
+			obstacle_climb = float(level.get("elevation_span", 0.0)) * 0.25
 
 	var hover_throttle: float = clampf((gravity * REF_MASS) / REF_MAX_THRUST_UP, 0.0, 1.0)
 	var hover_burn_per_sec: float = hover_throttle * REF_BURN_UP
@@ -110,7 +131,7 @@ static func compute_initial_fuel(level: Dictionary) -> float:
 	var est_cruise_sec: float = dx / 22.0
 	var est_climb_sec: float = (dy_climb + obstacle_climb) / 14.0
 	var est_descent_sec: float = (dy_down + obstacle_descent) / 10.0
-	var est_flight_sec: float = clampf(est_cruise_sec + est_climb_sec + est_descent_sec, 18.0, 95.0)
+	var est_flight_sec: float = clampf(est_cruise_sec + est_climb_sec + est_descent_sec, 18.0, 125.0)
 
 	var vertical_fuel: float = est_flight_sec * hover_burn_per_sec + obstacle_climb * 0.045
 	var lateral_fuel: float = (dx / 28.0) * REF_BURN_LAT
@@ -140,7 +161,7 @@ static func compute_initial_fuel(level: Dictionary) -> float:
 	if difficulty == "medium":
 		reserve_factor = 1.70
 	elif difficulty == "hard":
-		reserve_factor = 1.75
+		reserve_factor = 1.80 if not gates.is_empty() else 1.75
 
 	var raw_fuel: float = (vertical_fuel + lateral_fuel + wind_fuel) * reserve_factor
 	return snappedf(clampf(raw_fuel, MIN_INITIAL_FUEL, MAX_INITIAL_FUEL), 0.5)
@@ -219,7 +240,9 @@ static func validate_level_invariants(level: Dictionary) -> Dictionary:
 		if bool(level.get("starts_on_launch_pad", false)):
 			var lp_l: float = float(level["launch_pad_x"]) - float(level["launch_pad_width"]) * 0.5
 			var lp_r: float = float(level["launch_pad_x"]) + float(level["launch_pad_width"]) * 0.5
-			if obs_r > lp_l - 60.0 and obs_l < lp_r + 60.0:
+			var lp_y_ref: float = float(level["launch_pad_y"])
+			var is_overhead_vgate: bool = str(obs.get("gate_kind", "horizontal")) == "vertical" and obs_b >= (lp_y_ref + 100.0)
+			if not is_overhead_vgate and obs_r > lp_l - 60.0 and obs_l < lp_r + 60.0:
 				errors.append("Obstacle '%s' encroaches on launch pad clearance." % str(obs["id"]))
 		if obs_b >= obs_t or obs_l >= obs_r:
 			errors.append("Obstacle '%s' has non-positive dimensions." % str(obs["id"]))
@@ -232,6 +255,39 @@ static func validate_level_invariants(level: Dictionary) -> Dictionary:
 			errors.append("Obstacle navigable vertical corridor %.1f is below 130.0 minimum." % (c_max_y - c_min_y))
 		if c_max_y > max_y - 20.0:
 			errors.append("Obstacle navigable corridor exceeds corridor ceiling.")
+
+	var gates: Array = level.get("gates", [])
+	var v_gate_count: int = 0
+	var h_gate_count: int = 0
+	for g in gates:
+		var g_kind: String = str(g.get("kind", g.get("type", "")))
+		if g_kind == "vertical":
+			v_gate_count += 1
+			var ap_w: float = float(g.get("aperture_width", 0.0))
+			var ap_l: float = float(g.get("aperture_left", 0.0))
+			var ap_r: float = float(g.get("aperture_right", 0.0))
+			var shelf_b: float = float(g.get("shelf_bottom_y", 0.0))
+			var shelf_t: float = float(g.get("shelf_top_y", 0.0))
+			if ap_w < 100.0 or absf((ap_r - ap_l) - ap_w) > 1e-3:
+				errors.append("Vertical gate aperture width %.1f is invalid or below 100.0 minimum." % ap_w)
+			if shelf_t <= shelf_b:
+				errors.append("Vertical gate shelf vertical bounds are invalid.")
+			if not g.has("aperture_x"):
+				errors.append("Vertical gate missing aperture_x metadata.")
+		elif g_kind == "horizontal":
+			h_gate_count += 1
+			var gh: float = float(g.get("gap_height", 0.0))
+			var gb: float = float(g.get("gap_bottom", 0.0))
+			var gt: float = float(g.get("gap_top", 0.0))
+			if gh < 130.0 or absf((gt - gb) - gh) > 1e-3:
+				errors.append("Horizontal gate '%s' gap height %.1f is invalid or below 130.0 minimum." % [str(g.get("id", "")), gh])
+			if gt > max_y - 20.0 or gb < min_y + 20.0:
+				errors.append("Horizontal gate '%s' opening violates corridor vertical margins." % str(g.get("id", "")))
+		else:
+			errors.append("Unknown gate kind '%s'." % g_kind)
+	if str(level.get("level_id", "")) == "triple_gate":
+		if gates.size() != 3 or v_gate_count != 1 or h_gate_count != 2:
+			errors.append("Level 4 must define exactly 1 vertical gate and 2 horizontal gates.")
 
 	var init_fuel: float = float(level.get("initial_fuel", 0.0))
 	if init_fuel < MIN_INITIAL_FUEL or init_fuel > MAX_INITIAL_FUEL:
@@ -551,5 +607,243 @@ static func _build_level_3(run_seed: int, rng: RandomNumberGenerator) -> Diction
 			"corridor_min_y": corridor_min_y,
 			"corridor_max_y": corridor_max_y,
 			"target_pass_y": target_pass_y,
+		},
+	}
+
+
+# Level 4 (Hard): 3-gate gauntlet — 1 vertical gate above launch pad + 2 horizontal gates + target pad.
+static func _build_level_4(run_seed: int, rng: RandomNumberGenerator) -> Dictionary:
+	var min_x: float = -900.0
+	var max_x: float = 900.0
+	var min_y: float = -120.0
+	var max_y: float = 760.0
+
+	var launch_pad_width: float = 120.0
+	var launch_pad_x: float = snappedf(rng.randf_range(-670.0, -590.0), 1.0)
+	var launch_pad_y: float = snappedf(rng.randf_range(10.0, 45.0), 1.0)
+	var lp_left: float = launch_pad_x - launch_pad_width * 0.5
+	var lp_right: float = launch_pad_x + launch_pad_width * 0.5
+
+	var pad_width: float = snappedf(rng.randf_range(110.0, 128.0), 1.0)
+	var pad_x: float = snappedf(rng.randf_range(540.0, 650.0), 1.0)
+	var pad_y: float = snappedf(rng.randf_range(20.0, 75.0), 1.0)
+	var pad_left: float = pad_x - pad_width * 0.5
+	var pad_right: float = pad_x + pad_width * 0.5
+
+	var mid_ground_y: float = snappedf(minf(launch_pad_y, pad_y) + rng.randf_range(5.0, 30.0), 1.0)
+
+	# Gate 1: Vertical gate (horizontal shelves forming an overhead vertical aperture).
+	var vg_y: float = snappedf(launch_pad_y + rng.randf_range(165.0, 210.0), 1.0)
+	var vg_thickness: float = 34.0
+	var vg_aperture_w: float = snappedf(rng.randf_range(116.0, 144.0), 1.0)
+	var vg_center_x: float = snappedf(launch_pad_x + rng.randf_range(-20.0, 35.0), 1.0)
+	var vg_ap_left: float = vg_center_x - vg_aperture_w * 0.5
+	var vg_ap_right: float = vg_center_x + vg_aperture_w * 0.5
+
+	var vg_left_outer: float = maxf(min_x + 30.0, launch_pad_x - 210.0)
+	var vg_left_w: float = maxf(40.0, vg_ap_left - vg_left_outer)
+	var vg_right_outer: float = maxf(lp_right + 100.0, vg_ap_right + 95.0)
+	var vg_right_w: float = maxf(40.0, vg_right_outer - vg_ap_right)
+
+	# Vertical baffle connecting right shelf down to ground so craft must climb through the vertical gate.
+	var baffle_w: float = 32.0
+	var baffle_x: float = vg_right_outer - baffle_w * 0.5
+	var baffle_top: float = vg_y - vg_thickness * 0.5
+	var baffle_h: float = maxf(40.0, baffle_top - mid_ground_y)
+
+	# Gate 2: First horizontal gate (elevated opening after clearing the vertical gate).
+	var hg1_x: float = snappedf(lerpf(vg_right_outer + 150.0, pad_left - 340.0, rng.randf_range(0.25, 0.55)), 1.0)
+	var hg1_w: float = snappedf(rng.randf_range(44.0, 56.0), 1.0)
+	var hg1_gap_h: float = snappedf(rng.randf_range(165.0, 195.0), 1.0)
+	var hg1_bot: float = snappedf(vg_y + rng.randf_range(75.0, 130.0), 1.0)
+	var hg1_top: float = hg1_bot + hg1_gap_h
+	var hg1_ceil_top: float = max_y - 20.0
+	var hg1_lower_h: float = maxf(40.0, hg1_bot - mid_ground_y)
+	var hg1_upper_h: float = maxf(40.0, hg1_ceil_top - hg1_top)
+
+	# Gate 3: Second horizontal gate (shifted lower toward pad approach for S-curve traversal).
+	var hg2_x: float = snappedf(lerpf(hg1_x + 220.0, pad_left - 135.0, rng.randf_range(0.42, 0.68)), 1.0)
+	var hg2_w: float = snappedf(rng.randf_range(44.0, 56.0), 1.0)
+	var hg2_gap_h: float = snappedf(rng.randf_range(165.0, 195.0), 1.0)
+	var hg2_bot: float = snappedf(clampf(hg1_bot - rng.randf_range(75.0, 135.0), pad_y + 90.0, hg1_bot - 50.0), 1.0)
+	var hg2_top: float = hg2_bot + hg2_gap_h
+	var hg2_lower_h: float = maxf(40.0, hg2_bot - mid_ground_y)
+	var hg2_upper_h: float = maxf(40.0, hg1_ceil_top - hg2_top)
+
+	var obstacles: Array[Dictionary] = [
+		{
+			"id": "vgate_left",
+			"gate_kind": "vertical",
+			"center_x": vg_left_outer + vg_left_w * 0.5,
+			"center_y": vg_y,
+			"width": vg_left_w,
+			"height": vg_thickness,
+		},
+		{
+			"id": "vgate_right",
+			"gate_kind": "vertical",
+			"center_x": vg_ap_right + vg_right_w * 0.5,
+			"center_y": vg_y,
+			"width": vg_right_w,
+			"height": vg_thickness,
+		},
+		{
+			"id": "vgate_baffle",
+			"gate_kind": "vertical_wall",
+			"center_x": baffle_x,
+			"center_y": mid_ground_y + baffle_h * 0.5,
+			"width": baffle_w,
+			"height": baffle_h,
+		},
+		{
+			"id": "hgate1_lower",
+			"gate_kind": "horizontal",
+			"center_x": hg1_x,
+			"center_y": mid_ground_y + hg1_lower_h * 0.5,
+			"width": hg1_w,
+			"height": hg1_lower_h,
+		},
+		{
+			"id": "hgate1_upper",
+			"gate_kind": "horizontal",
+			"center_x": hg1_x,
+			"center_y": hg1_top + hg1_upper_h * 0.5,
+			"width": hg1_w,
+			"height": hg1_upper_h,
+		},
+		{
+			"id": "hgate2_lower",
+			"gate_kind": "horizontal",
+			"center_x": hg2_x,
+			"center_y": mid_ground_y + hg2_lower_h * 0.5,
+			"width": hg2_w,
+			"height": hg2_lower_h,
+		},
+		{
+			"id": "hgate2_upper",
+			"gate_kind": "horizontal",
+			"center_x": hg2_x,
+			"center_y": hg2_top + hg2_upper_h * 0.5,
+			"width": hg2_w,
+			"height": hg2_upper_h,
+		},
+	]
+
+	var wind_zone: String = "takeoff" if rng.randi_range(0, 1) == 0 else "landing"
+	var wind_zone_center_x: float = launch_pad_x if wind_zone == "takeoff" else pad_x
+	var wind_zone_radius: float = snappedf(rng.randf_range(190.0, 240.0), 1.0)
+
+	var terrain_left := PackedVector2Array([
+		Vector2(-940.0, 340.0),
+		Vector2(lp_left - 80.0, launch_pad_y + 75.0),
+		Vector2(lp_left - 26.0, launch_pad_y),
+		Vector2(lp_left, launch_pad_y),
+	])
+	var terrain_mid := PackedVector2Array([
+		Vector2(lp_right, launch_pad_y),
+		Vector2(lp_right + 28.0, launch_pad_y),
+		Vector2(baffle_x - baffle_w, mid_ground_y),
+		Vector2(hg1_x, mid_ground_y),
+		Vector2(hg2_x, mid_ground_y),
+		Vector2(pad_left - 30.0, pad_y),
+		Vector2(pad_left, pad_y),
+	])
+	var terrain_right := PackedVector2Array([
+		Vector2(pad_right, pad_y),
+		Vector2(pad_right + 30.0, pad_y),
+		Vector2(minf(830.0, pad_right + 140.0), pad_y + 135.0),
+		Vector2(940.0, 350.0),
+	])
+
+	var spawn_pos := Vector2(launch_pad_x, launch_pad_y + LANDER_HALF_HEIGHT_REF)
+	var gates: Array[Dictionary] = [
+		{
+			"id": "vertical_gate",
+			"kind": "vertical",
+			"type": "vertical",
+			"center_x": vg_center_x,
+			"aperture_x": vg_center_x,
+			"aperture_left": vg_ap_left,
+			"aperture_right": vg_ap_right,
+			"aperture_width": vg_aperture_w,
+			"y": vg_y,
+			"shelf_bottom_y": vg_y - vg_thickness * 0.5,
+			"shelf_top_y": vg_y + vg_thickness * 0.5,
+			"thickness": vg_thickness,
+			"target_y": vg_y + vg_thickness * 0.5 + 55.0,
+		},
+		{
+			"id": "horizontal_gate_1",
+			"kind": "horizontal",
+			"type": "horizontal",
+			"x": hg1_x,
+			"center_x": hg1_x,
+			"width": hg1_w,
+			"gap_bottom": hg1_bot,
+			"gap_top": hg1_top,
+			"gap_height": hg1_gap_h,
+			"target_y": (hg1_bot + hg1_top) * 0.5,
+		},
+		{
+			"id": "horizontal_gate_2",
+			"kind": "horizontal",
+			"type": "horizontal",
+			"x": hg2_x,
+			"center_x": hg2_x,
+			"width": hg2_w,
+			"gap_bottom": hg2_bot,
+			"gap_top": hg2_top,
+			"gap_height": hg2_gap_h,
+			"target_y": (hg2_bot + hg2_top) * 0.5,
+		},
+	]
+
+	return {
+		"level_id": "triple_gate",
+		"level_number": 4,
+		"difficulty": "hard",
+		"display_name": "Level 4 — Hard (Triple Gate)",
+		"scene_path": "res://scenes/levels/level_4_triple_gate.tscn",
+		"seed": run_seed,
+		"gravity_g": 1.5,
+		"gravity": 1.5 * GRAVITY_1G,
+		"wind_mode": WindModel.MODE_LOCALIZED,
+		"wind_zone": wind_zone,
+		"wind_zone_center_x": wind_zone_center_x,
+		"wind_zone_radius": wind_zone_radius,
+		"starts_on_launch_pad": true,
+		"launch_pad_x": launch_pad_x,
+		"launch_pad_y": launch_pad_y,
+		"launch_pad_width": launch_pad_width,
+		"pad_x": pad_x,
+		"pad_y": pad_y,
+		"pad_width": pad_width,
+		"safe_vx": 2.2,
+		"safe_vy": 4.0,
+		"safe_angle": 10.0,
+		"spawn_pos": spawn_pos,
+		"spawn_vel": Vector2(0.0, 0.0),
+		"spawn_angle_deg": 0.0,
+		"elevation_span": (hg1_top - launch_pad_y),
+		"corridor": {
+			"min_x": min_x,
+			"max_x": max_x,
+			"min_y": min_y,
+			"max_y": max_y,
+		},
+		"max_ticks": MAX_TICKS,
+		"terrain_left": terrain_left,
+		"terrain_mid": terrain_mid,
+		"terrain_right": terrain_right,
+		"terrain_segments": [terrain_left, terrain_mid, terrain_right],
+		"obstacles": obstacles,
+		"gates": gates,
+		"obstacle_meta": {
+			"kind": "triple_gate",
+			"x": hg1_x,
+			"width": hg1_w,
+			"corridor_min_y": minf(hg1_bot, hg2_bot),
+			"corridor_max_y": maxf(hg1_top, hg2_top),
+			"target_pass_y": (hg1_bot + hg1_top) * 0.5,
 		},
 	}

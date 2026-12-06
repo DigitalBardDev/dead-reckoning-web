@@ -27,9 +27,10 @@ func run_all() -> Dictionary:
 	_run_test("boundary_corridor_oob_and_timeout", _test_boundary_corridor_oob_and_timeout)
 	_run_test("scoring_composite_formula_and_floor", _test_scoring_composite_formula_and_floor)
 	_run_test("deterministic_seed_generation_and_dual_rng", _test_deterministic_seed_generation_and_dual_rng)
-	_run_test("level_1_2_3_rules_and_safety_invariants", _test_level_1_2_3_rules_and_safety_invariants)
+	_run_test("level_1_to_4_rules_and_safety_invariants", _test_level_1_to_4_rules_and_safety_invariants)
 	_run_test("level_3_liftoff_safeguard_and_hazards", _test_level_3_liftoff_safeguard_and_hazards)
 	_run_test("level_3_takeoff_obstacle_landing_flow", _test_level_3_takeoff_obstacle_landing_flow)
+	_run_test("level_4_triple_gate_sensors_and_starter_verified", _test_level_4_triple_gate_sensors_and_starter_verified)
 	_run_test("deterministic_xy_lidar_terrain_and_obstacles", _test_deterministic_xy_lidar_terrain_and_obstacles)
 	_run_test("deterministic_dynamic_fuel_scaling_and_verifier_parity", _test_deterministic_dynamic_fuel_scaling_and_verifier_parity)
 	_run_test("blind_autopilot_sensors_and_gate_navigation", _test_blind_autopilot_sensors_and_gate_navigation)
@@ -322,18 +323,21 @@ func _test_deterministic_seed_generation_and_dual_rng() -> void:
 	_assert_eq(LevelDefinitions.get_default_seed("calibration"), 1001, "Curated default seed for Level 1")
 	_assert_eq(LevelDefinitions.get_default_seed("crosswind"), 2025, "Curated default seed for Level 2")
 	_assert_eq(LevelDefinitions.get_default_seed("takeoff_obstacle"), 3037, "Curated default seed for Level 3")
+	_assert_eq(LevelDefinitions.get_default_seed("triple_gate"), 4049, "Curated default seed for Level 4")
 
 
-func _test_level_1_2_3_rules_and_safety_invariants() -> void:
+func _test_level_1_to_4_rules_and_safety_invariants() -> void:
 	# Arrange & Act
-	_assert_eq(LevelDefinitions.get_all_level_ids().size(), 3, "Prototype must have strictly 3 levels")
-	_assert_true(LevelDefinitions.get_level("level_4_out_of_scope", 1).is_empty(), "Unknown level_id rejected")
+	_assert_eq(LevelDefinitions.get_all_level_ids().size(), 4, "Prototype must expose Levels 1 through 4")
+	_assert_true(LevelDefinitions.get_level("level_5_out_of_scope", 1).is_empty(), "Unknown level_id rejected")
 
 	# Validate invariants across 30 seeds per level + curated defaults
 	var seen_takeoff_wind: bool = false
 	var seen_landing_wind: bool = false
 	var seen_gate: bool = false
 	var seen_spire: bool = false
+	var seen_l4_takeoff_wind: bool = false
+	var seen_l4_landing_wind: bool = false
 
 	for level_id in LevelDefinitions.get_all_level_ids():
 		var default_lvl: Dictionary = LevelDefinitions.get_level(level_id)
@@ -385,9 +389,40 @@ func _test_level_1_2_3_rules_and_safety_invariants() -> void:
 				var calm_sample: Vector2 = w3.sample_wind(50.0, 0.0, calm_x)
 				_assert_true(absf(strong_sample.x) >= 650.0, "L3 localized wind must be strong at active pad zone")
 				_assert_eq(calm_sample, Vector2.ZERO, "L3 localized wind must be calm at the opposite pad")
+			elif level_id == "triple_gate":
+				_assert_true(bool(lvl["starts_on_launch_pad"]), "L4 must start on launch pad")
+				_assert_true(lvl.has("gates") and lvl["gates"].size() == 3, "L4 must define exactly 3 gates")
+				var v_count: int = 0
+				var h_count: int = 0
+				for gate in lvl["gates"]:
+					if str(gate.get("kind", "")) == "vertical":
+						v_count += 1
+					elif str(gate.get("kind", "")) == "horizontal":
+						h_count += 1
+				_assert_eq(v_count, 1, "L4 must contain exactly 1 vertical gate")
+				_assert_eq(h_count, 2, "L4 must contain exactly 2 horizontal gates")
+				var wz4: String = str(lvl["wind_zone"])
+				_assert_true(wz4 == "takeoff" or wz4 == "landing", "L4 wind_zone must be takeoff or landing")
+				if wz4 == "takeoff":
+					seen_l4_takeoff_wind = true
+				else:
+					seen_l4_landing_wind = true
+				var w4 = WindModel.new()
+				w4.configure(lvl["wind_mode"], s, level_id, lvl)
+				var active_x4: float = float(lvl["launch_pad_x"]) if wz4 == "takeoff" else float(lvl["pad_x"])
+				var calm_x4: float = float(lvl["pad_x"]) if wz4 == "takeoff" else float(lvl["launch_pad_x"])
+				var strong4: Vector2 = w4.sample_wind(50.0, 0.0, active_x4)
+				var calm4: Vector2 = w4.sample_wind(50.0, 0.0, calm_x4)
+				_assert_true(absf(strong4.x) >= 650.0, "L4 localized wind must be strong at active pad zone")
+				_assert_eq(calm4, Vector2.ZERO, "L4 localized wind must be calm at opposite pad")
+				_assert_true(
+					float(lvl["initial_fuel"]) >= LevelDefinitions.MIN_INITIAL_FUEL and float(lvl["initial_fuel"]) <= LevelDefinitions.MAX_INITIAL_FUEL,
+					"L4 dynamic initial_fuel must stay within configured bounds"
+				)
 
 	_assert_true(seen_takeoff_wind and seen_landing_wind, "L3 seeds must generate both takeoff and landing localized wind zones")
 	_assert_true(seen_gate and seen_spire, "L3 seeds must generate both gate and spire obstacle types")
+	_assert_true(seen_l4_takeoff_wind and seen_l4_landing_wind, "L4 seeds must generate both takeoff and landing localized wind zones")
 
 
 func _test_level_3_liftoff_safeguard_and_hazards() -> void:
@@ -514,6 +549,57 @@ fn on_tick() {
 		_assert_eq(summary["liftoff_state"], Scoring.LIFTOFF_CLEARED, "L3 seed %d must clear liftoff" % test_seed)
 		_assert_eq(summary["status"], Scoring.STATUS_LANDED, "L3 seed %d (%s wind) must LAND cleanly" % [test_seed, lvl["wind_zone"]])
 		_assert_true(int(summary["score"]) >= 100, "L3 seed %d landed score >= 100" % test_seed)
+
+
+func _test_level_4_triple_gate_sensors_and_starter_verified() -> void:
+	# Arrange: Check vertical-gate metadata and sensor geometry on default seed 4049
+	var lvl_def: Dictionary = LevelDefinitions.get_level("triple_gate", 4049)
+	var gates: Array = lvl_def.get("gates", [])
+	_assert_eq(gates.size(), 3, "Level 4 default seed must expose 3 gates")
+	if gates.size() < 3:
+		return
+	var vgate: Dictionary = gates[0]
+	var ap_x: float = float(vgate.get("aperture_x", vgate.get("center_x", 0.0)))
+	var shelf_top_y: float = float(vgate.get("shelf_top_y", float(vgate.get("y", 0.0)) + 17.0))
+	var below_pos := Vector2(float(lvl_def["launch_pad_x"]), float(lvl_def["launch_pad_y"]) + SimState.LANDER_HALF_HEIGHT)
+	var above_pos := Vector2(ap_x, shelf_top_y + 40.0)
+	var sensor_below: Dictionary = SimState.sample_vgate_sensor_aero(below_pos, lvl_def)
+	var sensor_above: Dictionary = SimState.sample_vgate_sensor_aero(above_pos, lvl_def)
+
+	_assert_eq(str(vgate.get("kind", "")), "vertical", "First gate metadata kind must be vertical")
+	_assert_true(vgate.has("aperture_x") and vgate.has("aperture_width") and vgate.has("shelf_top_y"), "Vertical gate metadata must include aperture_x, aperture_width, and shelf_top_y")
+	_assert_true(float(sensor_below["vgate_dist"]) < 999.0, "vgate_dist must detect overhead vertical gate from launch pad")
+	_assert_true(float(sensor_below["vgate_width"]) >= 100.0, "vgate_width must report valid aperture width")
+	_assert_near(float(sensor_above["vgate_dist"]), 1000.0, 1e-6, "vgate_dist must report 1000.0 once cleared above shelf")
+
+	# Pick default seed (landing wind) plus first custom takeoff-wind seed
+	var takeoff_seed: int = -1
+	for s in range(1, 31):
+		var cand: Dictionary = LevelDefinitions.get_level("triple_gate", s)
+		if str(cand.get("wind_zone", "")) == "takeoff":
+			takeoff_seed = s
+			break
+	_assert_true(takeoff_seed > 0, "Must find a Level 4 seed with takeoff localized wind")
+	if takeoff_seed <= 0:
+		return
+
+	# Act & Assert: LEVEL_4_STARTER must complete cleanly with 0% hull damage and VERIFIED parity
+	for test_seed in [4049, takeoff_seed]:
+		var runner = SimState.new()
+		var start_res: Dictionary = runner.start("triple_gate", test_seed, StarterTemplate.LEVEL_4_STARTER)
+		_assert_true(start_res["ok"], "L4 starter compiles on seed %d" % test_seed)
+		for _t in range(LevelDefinitions.MAX_TICKS + 1):
+			if runner.status != Scoring.STATUS_RUNNING:
+				break
+			runner.step_with_script()
+		var summary: Dictionary = runner.get_summary()
+		var ver: Dictionary = ScoreVerifier.verify_run(runner.build_verification_record())
+		_assert_eq(summary["liftoff_state"], Scoring.LIFTOFF_CLEARED, "L4 seed %d must clear liftoff" % test_seed)
+		_assert_eq(summary["status"], Scoring.STATUS_LANDED, "L4 seed %d must LAND cleanly" % test_seed)
+		_assert_near(float(summary["hull_damage"]), 0.0, 1e-6, "L4 seed %d starter must finish with 0%% hull damage" % test_seed)
+		_assert_true(int(summary["score"]) >= 500, "L4 seed %d landed score >= 500" % test_seed)
+		_assert_true(runner.vm.get_fault_log().is_empty(), "L4 seed %d starter must incur zero VM faults" % test_seed)
+		_assert_eq(ver["verdict"], ScoreVerifier.RESULT_VERIFIED, "L4 seed %d starter must verify as VERIFIED" % test_seed)
 
 
 func _test_deterministic_xy_lidar_terrain_and_obstacles() -> void:
@@ -900,7 +986,7 @@ func _test_scene_lander_and_levels_integrity() -> void:
 		_assert_near(ray_r.target_position.length(), 2000.0, 1e-2, "RayClearanceRight max range 2000")
 		lander.free()
 
-	# Verify all 3 level scenes instantiate with seed-driven geometry
+	# Verify all level scenes instantiate with seed-driven geometry
 	for level_id in LevelDefinitions.get_all_level_ids():
 		var seed_val: int = LevelDefinitions.get_default_seed(level_id)
 		var cfg: Dictionary = LevelDefinitions.get_level(level_id, seed_val)

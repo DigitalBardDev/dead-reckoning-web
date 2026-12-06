@@ -19,7 +19,7 @@ func run_all(tree_root: Window = null) -> Dictionary:
 	_tests_run = 0
 
 	_run_test("main_scene_configured", _test_main_scene_configured)
-	_run_test("starter_templates_land_all_3_levels_verified", _test_starter_templates_land_all_3_levels_verified)
+	_run_test("starter_templates_land_all_levels_verified", _test_starter_templates_land_all_levels_verified)
 	_run_test("level_3_starter_clears_both_gate_and_spire_verified", _test_level_3_starter_clears_both_gate_and_spire_verified)
 	_run_test("camera_full_level_framing_editor_open_and_closed", func(): _test_camera_full_level_framing_editor_open_and_closed(tree_root))
 	_run_test("offscreen_pad_arrow_visibility_and_clamping", _test_offscreen_pad_arrow_visibility_and_clamping)
@@ -59,7 +59,7 @@ func _test_main_scene_configured() -> void:
 	_assert_eq(main_scene, "res://scenes/ui/main_ui.tscn", "application/run/main_scene must point to main_ui.tscn")
 
 
-func _test_starter_templates_land_all_3_levels_verified() -> void:
+func _test_starter_templates_land_all_levels_verified() -> void:
 	for level_id in LevelDefinitions.get_all_level_ids():
 		# Arrange
 		var default_seed: int = LevelDefinitions.get_default_seed(level_id)
@@ -81,8 +81,8 @@ func _test_starter_templates_land_all_3_levels_verified() -> void:
 		_assert_true(float(summary["hull_damage"]) == 0.0, "%s starter template should achieve clean 0%% damage landing" % level_id)
 		_assert_true(int(summary["score"]) >= 400, "%s starter template score >= 400" % level_id)
 		_assert_true(runner.vm.get_fault_log().is_empty(), "%s starter template must run with zero VM faults" % level_id)
-		if level_id == "takeoff_obstacle":
-			_assert_eq(summary["liftoff_state"], Scoring.LIFTOFF_CLEARED, "Level 3 starter must clear liftoff before landing")
+		if bool(runner.level.get("starts_on_launch_pad", false)):
+			_assert_eq(summary["liftoff_state"], Scoring.LIFTOFF_CLEARED, "%s starter must clear liftoff before landing" % level_id)
 		_assert_eq(ver["verdict"], ScoreVerifier.RESULT_VERIFIED, "%s starter template run must verify as VERIFIED" % level_id)
 
 

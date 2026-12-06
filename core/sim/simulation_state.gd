@@ -232,7 +232,12 @@ static func check_obstacle_overlap(aero_pos: Vector2, level: Dictionary) -> Dict
 	return {"hit": false}
 
 
-static func sample_axis_lidar_aero(aero_pos: Vector2, dx_to_pad: float, level: Dictionary) -> Dictionary:
+static func sample_axis_lidar_aero(
+	aero_pos: Vector2,
+	dx_to_pad: float,
+	level: Dictionary,
+	precomputed_center_down: float = -1.0
+) -> Dictionary:
 	var hw: float = LANDER_HALF_WIDTH
 	var hh: float = LANDER_HALF_HEIGHT
 	var y_span: float = hh - 2.0
@@ -257,8 +262,13 @@ static func sample_axis_lidar_aero(aero_pos: Vector2, dx_to_pad: float, level: D
 			raycast_terrain_aero(Vector2(aero_pos.x - hw, aero_pos.y - y_span), dir_left, level, LIDAR_MAX_RANGE)
 		)
 	)
+	var center_down: float = (
+		minf(precomputed_center_down, LIDAR_MAX_RANGE)
+		if precomputed_center_down >= 0.0
+		else raycast_terrain_aero(Vector2(aero_pos.x, aero_pos.y - hh), dir_down, level, LIDAR_MAX_RANGE)
+	)
 	var d_down: float = minf(
-		raycast_terrain_aero(Vector2(aero_pos.x, aero_pos.y - hh), dir_down, level, LIDAR_MAX_RANGE),
+		center_down,
 		minf(
 			raycast_terrain_aero(Vector2(aero_pos.x - x_span, aero_pos.y - hh), dir_down, level, LIDAR_MAX_RANGE),
 			raycast_terrain_aero(Vector2(aero_pos.x + x_span, aero_pos.y - hh), dir_down, level, LIDAR_MAX_RANGE)
@@ -478,13 +488,35 @@ static func raycast_terrain_aero(
 		if lp_hit >= 0.0 and lp_hit < best_dist:
 			best_dist = lp_hit
 
+	var ray_min_x: float = origin_aero.x
+	var ray_max_x: float = origin_aero.x
+	if dir_aero.x > 1e-9:
+		ray_max_x = origin_aero.x + dir_aero.x * best_dist
+	elif dir_aero.x < -1e-9:
+		ray_min_x = origin_aero.x + dir_aero.x * best_dist
+
 	var segments: Array = level.get("terrain_segments", [])
 	for seg in segments:
 		var poly: PackedVector2Array = seg
-		for i in range(poly.size() - 1):
-			var d: float = _ray_segment_dist(origin_aero, dir_aero, poly[i], poly[i + 1])
+		var n_pts: int = poly.size()
+		if n_pts < 2:
+			continue
+		if poly[n_pts - 1].x < ray_min_x - 1e-6 or poly[0].x > ray_max_x + 1e-6:
+			continue
+		for i in range(n_pts - 1):
+			var a: Vector2 = poly[i]
+			var b: Vector2 = poly[i + 1]
+			if b.x < ray_min_x - 1e-6:
+				continue
+			if a.x > ray_max_x + 1e-6:
+				break
+			var d: float = _ray_segment_dist(origin_aero, dir_aero, a, b)
 			if d >= 0.0 and d < best_dist:
 				best_dist = d
+				if dir_aero.x > 1e-9:
+					ray_max_x = origin_aero.x + dir_aero.x * best_dist
+				elif dir_aero.x < -1e-9:
+					ray_min_x = origin_aero.x + dir_aero.x * best_dist
 
 	var obstacles: Array = level.get("obstacles", [])
 	for obs in obstacles:
@@ -492,9 +524,15 @@ static func raycast_terrain_aero(
 		var oy: float = float(obs["center_y"])
 		var hw: float = float(obs["width"]) * 0.5
 		var hh: float = float(obs["height"]) * 0.5
+		if ox + hw < ray_min_x - 1e-6 or ox - hw > ray_max_x + 1e-6:
+			continue
 		var d_obs: float = _ray_aabb_dist(origin_aero, dir_aero, ox - hw, oy - hh, ox + hw, oy + hh)
 		if d_obs >= 0.0 and d_obs < best_dist:
 			best_dist = d_obs
+			if dir_aero.x > 1e-9:
+				ray_max_x = origin_aero.x + dir_aero.x * best_dist
+			elif dir_aero.x < -1e-9:
+				ray_min_x = origin_aero.x + dir_aero.x * best_dist
 
 	return best_dist
 
@@ -611,6 +649,12 @@ func start(level_id: String, p_seed: int = -1, p_script_source: String = "") -> 
 func step_with_script() -> String:
 	if status != Scoring.STATUS_RUNNING:
 		return status
+	var aero_pos_pre: Vector2 = godot_to_aero_pos(godot_pos)
+	var oob_pre: Dictionary = Scoring.check_corridor_or_timeout(aero_pos_pre.x, aero_pos_pre.y, tick, level)
+	if oob_pre["aborted"]:
+		status = str(oob_pre["status"])
+		score = 0
+		return status
 	var tel: Dictionary = _sample_telemetry()
 	var vm_res: Dictionary = vm.execute_tick(tel, tick)
 	var cmd: Dictionary = vm_res["thrust"]
@@ -689,18 +733,24 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 			godot_vel = Vector2.ZERO
 			godot_ang_vel = 0.0
 			return status
-		# Push lander out along minimum penetration axis and bounce.
-		if float(obs_hit["pen_x"]) <= float(obs_hit["pen_y"]):
+		# Push lander out along minimum penetration axis and bounce (never ejecting underground).
+		var push_horizontal: bool = float(obs_hit["pen_x"]) <= float(obs_hit["pen_y"])
+		var sign_y: float = 1.0 if aero_pos.y >= float(obs["center_y"]) else -1.0
+		var candidate_aero_y: float = float(obs["center_y"]) + sign_y * (float(obs["height"]) * 0.5 + LANDER_HALF_HEIGHT)
+		if not push_horizontal and sign_y < 0.0:
+			var ground_y: float = sample_terrain_height_at(aero_pos.x, level)
+			if (candidate_aero_y - LANDER_HALF_HEIGHT) < ground_y:
+				push_horizontal = true
+
+		if push_horizontal:
 			var sign_x: float = -1.0 if aero_pos.x < float(obs["center_x"]) else 1.0
 			godot_pos.x = float(obs["center_x"]) + sign_x * (float(obs["width"]) * 0.5 + LANDER_HALF_WIDTH)
 			godot_vel.x = sign_x * absf(godot_vel.x) * 0.35
 		else:
-			var sign_y: float = 1.0 if aero_pos.y >= float(obs["center_y"]) else -1.0
-			var new_aero_y: float = float(obs["center_y"]) + sign_y * (float(obs["height"]) * 0.5 + LANDER_HALF_HEIGHT)
-			godot_pos.y = -new_aero_y
+			godot_pos.y = -candidate_aero_y
 			godot_vel.y = -sign_y * absf(godot_vel.y) * 0.35
 		tick += 1
-		return status
+		return _apply_post_step_corridor_or_timeout()
 
 	# Terrain / pad / launch-pad surface contact check at lander foot elevation.
 	var surface_y: float = sample_terrain_height_at(aero_pos.x, level)
@@ -721,7 +771,7 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 			godot_vel.x *= 0.85
 			godot_ang_vel *= 0.5
 			tick += 1
-			return status
+			return _apply_post_step_corridor_or_timeout()
 
 		var pad_x: float = float(level["pad_x"])
 		var half_pad: float = float(level["pad_width"]) * 0.5
@@ -774,6 +824,15 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 			godot_vel.x *= 0.8
 
 	tick += 1
+	return _apply_post_step_corridor_or_timeout()
+
+
+func _apply_post_step_corridor_or_timeout() -> String:
+	var aero_pos_post: Vector2 = godot_to_aero_pos(godot_pos)
+	var post_check: Dictionary = Scoring.check_corridor_or_timeout(aero_pos_post.x, aero_pos_post.y, tick, level)
+	if post_check["aborted"]:
+		status = str(post_check["status"])
+		score = 0
 	return status
 
 
@@ -787,7 +846,7 @@ func _sample_telemetry() -> Dictionary:
 	var alt: float = raycast_terrain_aero(origin_foot, down_dir, level)
 	var clr_l: float = raycast_terrain_aero(aero_pos, left_dir, level)
 	var clr_r: float = raycast_terrain_aero(aero_pos, right_dir, level)
-	var lidar: Dictionary = sample_axis_lidar_aero(aero_pos, float(level["pad_x"]) - aero_pos.x, level)
+	var lidar: Dictionary = sample_axis_lidar_aero(aero_pos, float(level["pad_x"]) - aero_pos.x, level, alt)
 	var wind_aero: Vector2 = wind_model.sample_wind(alt, float(tick) * FIXED_DT, aero_pos.x)
 
 	return build_telemetry(

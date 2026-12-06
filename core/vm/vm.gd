@@ -34,6 +34,7 @@ var _last_thrust: Dictionary = _zero_thrust()
 var _debug_log: Array[Dictionary] = []
 var _debug_seq: int = 0
 var _fault_log: Array[Dictionary] = []
+var _fault_seq: int = 0
 var _last_fault: Variant = null
 
 
@@ -81,6 +82,7 @@ func reset() -> void:
 	_debug_log.clear()
 	_debug_seq = 0
 	_fault_log.clear()
+	_fault_seq = 0
 	_last_fault = null
 
 
@@ -108,6 +110,10 @@ func get_debug_log() -> Array[Dictionary]:
 
 func get_fault_log() -> Array[Dictionary]:
 	return _fault_log.duplicate(true)
+
+
+func get_total_fault_count() -> int:
+	return _fault_seq
 
 
 func get_last_fault() -> Variant:
@@ -555,8 +561,11 @@ func _push_debug(entry: Dictionary) -> void:
 
 
 func _record_fault(fault: Dictionary) -> void:
-	_last_fault = fault.duplicate()
-	_fault_log.append(fault.duplicate())
+	_fault_seq += 1
+	var stamped: Dictionary = fault.duplicate()
+	stamped["seq"] = _fault_seq
+	_last_fault = stamped.duplicate()
+	_fault_log.append(stamped)
 	while _fault_log.size() > FAULT_RING_CAPACITY:
 		_fault_log.pop_front()
 

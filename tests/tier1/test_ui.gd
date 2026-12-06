@@ -274,6 +274,10 @@ func _test_web_bridge_qa_contract_and_negative_paths() -> void:
 	_assert_true(bridge.qa_is_ready(), "Bridge must report ready after set_ready(true)")
 	_assert_true(bridge.qa_load_script("fn on_tick() {}")["ok"], "Configured load_script must succeed")
 	_assert_true(bridge.qa_start_run("calibration", 42, "autopilot")["ok"], "Configured start_run must succeed")
+	var js_seed_zero: Variant = JSON.parse_string(bridge._js_on_start_run(["calibration", 0, "autopilot"]))
+	_assert_true(js_seed_zero is Dictionary and bool(js_seed_zero["ok"]) and int(js_seed_zero["seed"]) == 0, "WebBridge JS start_run must preserve seed 0")
+	var js_seed_default: Variant = JSON.parse_string(bridge._js_on_start_run(["calibration"]))
+	_assert_true(js_seed_default is Dictionary and bool(js_seed_default["ok"]) and int(js_seed_default["seed"]) == -1, "WebBridge JS start_run must default omitted seed to -1")
 	_assert_eq(bridge.qa_verify_score()["verdict"], ScoreVerifier.RESULT_VERIFIED, "Configured verify_score must return VERIFIED")
 	var parsed: Variant = JSON.parse_string(bridge.qa_get_result_json())
 	_assert_true(parsed is Dictionary, "qa_get_result_json must return valid JSON object")
@@ -333,6 +337,10 @@ func _test_run_receipt_formatting_parsing_and_negative_paths() -> void:
 	var bad_level: Dictionary = RunReceipt.parse_receipt_or_seed("unknown_level:123", "calibration")
 	var bad_seed_oob: Dictionary = RunReceipt.parse_receipt_or_seed("triple_gate:9999999", "calibration")
 	var bad_seed_alpha: Dictionary = RunReceipt.parse_receipt_or_seed("triple_gate:abc", "calibration")
+	var bad_mode: Dictionary = RunReceipt.parse_receipt_or_seed("level_id=triple_gate seed=4049 mode=invalid", "calibration")
+	var bad_overflow_bare: Dictionary = RunReceipt.parse_receipt_or_seed("18446744073709551617", "calibration")
+	var bad_overflow_pair: Dictionary = RunReceipt.parse_receipt_or_seed("triple_gate:18446744073709551617", "calibration")
+	var seed_zero_pair: Dictionary = RunReceipt.parse_receipt_or_seed("triple_gate:0", "calibration")
 
 	# Assert
 	_assert_true(receipt.contains("run_hash: " + full_hash), "Receipt must include full 64-char run_hash without truncation")
@@ -371,6 +379,10 @@ func _test_run_receipt_formatting_parsing_and_negative_paths() -> void:
 	_assert_true(not bad_level["ok"], "Unknown level must fail parse")
 	_assert_true(not bad_seed_oob["ok"], "Out-of-range seed must fail parse")
 	_assert_true(not bad_seed_alpha["ok"], "Non-numeric seed must fail parse")
+	_assert_true(not bad_mode["ok"], "Unrecognized receipt mode must fail parse loudly")
+	_assert_true(not bad_overflow_bare["ok"], "64-bit integer overflow bare seed must fail parse")
+	_assert_true(not bad_overflow_pair["ok"], "64-bit integer overflow pair seed must fail parse")
+	_assert_true(seed_zero_pair["ok"] and int(seed_zero_pair["seed"]) == 0, "Seed 0 must parse validly")
 
 
 func _test_personal_bests_save_load_ranking_and_corrupt_recovery() -> void:
@@ -406,6 +418,14 @@ func _test_personal_bests_save_load_ranking_and_corrupt_recovery() -> void:
 	faster_tie["run_hash"] = "bbbb"
 	var r_tie: Dictionary = store_empty.record_run(faster_tie, {"verdict": "VERIFIED"})
 
+	var mismatch_high: Dictionary = base_run.duplicate()
+	mismatch_high["score"] = 999
+	var r_mismatch: Dictionary = store_empty.record_run(mismatch_high, {"verdict": "MISMATCH"})
+
+	var unverified_high: Dictionary = base_run.duplicate()
+	unverified_high["score"] = 990
+	var r_unverified: Dictionary = store_empty.record_run(unverified_high, {"verdict": "UNVERIFIED"})
+
 	var store_reloaded = PersonalBests.new(tmp_path)
 	var loaded_lm: Dictionary = store_reloaded.get_level_mode_best("triple_gate", "autopilot")
 	var loaded_seed: Dictionary = store_reloaded.get_seed_best("triple_gate", "autopilot", 4049)
@@ -413,6 +433,8 @@ func _test_personal_bests_save_load_ranking_and_corrupt_recovery() -> void:
 	_assert_true(bool(r1["is_new_level_best"]) and bool(r1["is_new_seed_best"]), "Initial landed run must set level and seed PB")
 	_assert_true(not bool(r_worse["recorded"]), "Lower score must not overwrite PB")
 	_assert_true(bool(r_tie["is_new_level_best"]), "Equal score with fewer ticks must beat existing PB")
+	_assert_true(not bool(r_mismatch["recorded"]), "MISMATCH run must never be recorded as PB")
+	_assert_true(not bool(r_unverified["recorded"]), "UNVERIFIED higher-score run must never overwrite VERIFIED PB")
 	_assert_eq(int(loaded_lm.get("best_score", -1)), 650, "Reloaded PB score must persist")
 	_assert_eq(int(loaded_lm.get("fewest_ticks", -1)), 3500, "Reloaded PB fewest_ticks must persist")
 	_assert_eq(str(loaded_seed.get("run_hash", "")), "bbbb", "Reloaded seed PB run_hash must persist")
@@ -491,15 +513,32 @@ func _test_main_ui_receipt_copy_inline_verify_load_and_pb(tree_root: Window) -> 
 	_assert_true(copied_receipt.contains("run_hash: " + expected_hash), "Copied receipt must contain full run_hash")
 	_assert_true(copied_receipt.contains("verification: VERIFIED"), "Copied receipt must contain verification status")
 	_assert_true(str(modal_after_finish["pb_text"]).contains("NEW LEVEL PERSONAL BEST"), "First landed run must report new personal best in modal")
+	_assert_true(str(modal_after_copy["pb_text"]).contains("NEW LEVEL PERSONAL BEST"), "Clicking Verify Score must preserve NEW LEVEL PERSONAL BEST banner")
 	_assert_true(ui.get_personal_best_label_text().contains("VERIFIED"), "Left-pane PB label must surface verified personal best")
 
 	_assert_true(load_l4["ok"], "Loading 'triple_gate:4049' must succeed")
 	_assert_eq(str(cfg_after_l4["level_id"]), "triple_gate", "Loading challenge switches level to triple_gate")
 	_assert_eq(int(cfg_after_l4["seed"]), 4049, "Loading challenge sets seed to 4049")
+	_assert_true(not bool(ui.get_summary_modal_state()["visible"]), "Loading a receipt/seed must hide stale summary modal")
+	_assert_eq(bridge.qa_verify_score()["verdict"], ScoreVerifier.RESULT_MISMATCH, "Verifying after loading preview must return MISMATCH")
 	_assert_true(load_roundtrip["ok"], "Loading full copied receipt must succeed")
 	_assert_eq(str(cfg_after_rt["level_id"]), "calibration", "Loading full receipt restores calibration level")
 	_assert_eq(int(cfg_after_rt["seed"]), 1001, "Loading full receipt restores seed 1001")
 	_assert_true(not load_invalid["ok"], "Malformed receipt input must be rejected cleanly")
+
+	# Verify focused text input suppresses manual keyboard thrust
+	_assert_true(bridge.qa_start_run("calibration", 1001, "manual")["ok"], "Manual run starts for focus guard test")
+	var code_edit_node: Control = ui._code_edit
+	code_edit_node.grab_focus()
+	Input.action_press("thrust_up")
+	ctrl.step_one_tick()
+	var focused_cmd: Dictionary = ctrl.build_verification_record()["input_log"][0]
+	code_edit_node.release_focus()
+	ctrl.step_one_tick()
+	var unfocused_cmd: Dictionary = ctrl.build_verification_record()["input_log"][1]
+	Input.action_release("thrust_up")
+	_assert_true(float(focused_cmd["up"]) == 0.0, "Focused CodeEdit must suppress manual thrust_up key polling")
+	_assert_true(float(unfocused_cmd["up"]) == 1.0, "Unfocused manual flight must restore full thrust_up polling")
 
 	# Teardown
 	if tree_root != null:

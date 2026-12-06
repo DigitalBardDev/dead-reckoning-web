@@ -37,6 +37,8 @@ func run_all() -> Dictionary:
 	_run_test("manual_shift_hold_limiter_behavior", _test_manual_shift_hold_limiter_behavior)
 	_run_test("full_360_spin_in_flight_and_upright_landing", _test_full_360_spin_in_flight_and_upright_landing)
 	_run_test("score_verification_verified_and_mismatch", _test_score_verification_verified_and_mismatch)
+	_run_test("obstacle_low_bounce_never_ejects_subterranean", _test_obstacle_low_bounce_never_ejects_subterranean)
+	_run_test("vm_fault_sequence_beyond_ring_capacity", _test_vm_fault_sequence_beyond_ring_capacity)
 	_run_test("determinism_two_run_hash_check", _test_determinism_two_run_hash_check)
 	_run_test("scene_lander_and_levels_integrity", _test_scene_lander_and_levels_integrity)
 
@@ -853,21 +855,65 @@ func _test_score_verification_verified_and_mismatch() -> void:
 	_assert_true(auto_verdict["verified"], "Authentic autopilot verified bool must be true")
 	_assert_true(auto_verdict["reasons"].is_empty(), "VERIFIED run must have empty mismatch reasons")
 
-	# Arrange & Act 2: Manual input_log run -> VERIFIED
+	# Arrange & Act 2: Manual input_log run to terminal completion -> VERIFIED
 	var manual_runner = SimState.new()
 	_assert_true(manual_runner.start("crosswind", 2025)["ok"], "Manual verify start")
-	for _t in range(400):
+	for _t in range(LevelDefinitions.MAX_TICKS + 1):
 		if manual_runner.status != Scoring.STATUS_RUNNING:
 			break
 		manual_runner.step_with_command(ThrusterCommand.create(0.3, 0.0, 0.2, 0.0, 0.0))
 	var manual_record: Dictionary = manual_runner.build_verification_record()
 	var manual_verdict: Dictionary = ScoreVerifier.verify_run(manual_record)
 
-	# Assert 2: Authentic manual input_log replay is VERIFIED
+	# Assert 2: Authentic terminal manual input_log replay is VERIFIED
+	_assert_true(manual_record["status"] != Scoring.STATUS_RUNNING, "Manual verification test run must reach terminal status")
 	_assert_eq(manual_verdict["verdict"], ScoreVerifier.RESULT_VERIFIED, "Authentic manual input_log run must be VERIFIED")
 	_assert_true(manual_verdict["verified"], "Authentic manual verified bool must be true")
 
-	# Act & Assert 3: Tampered fields must produce MISMATCH (test autopilot tamper + fast manual tampers)
+	# Arrange & Act 2b: Manual OOB (ABORTED) and Manual Timeout (7200 ticks, ABORTED) -> VERIFIED
+	var oob_runner = SimState.new()
+	_assert_true(oob_runner.start("calibration", 1001)["ok"], "Manual OOB start")
+	for _t in range(LevelDefinitions.MAX_TICKS + 1):
+		if oob_runner.status != Scoring.STATUS_RUNNING:
+			break
+		oob_runner.step_with_command(ThrusterCommand.create(1.0, 1.0, 0.0, 0.0, 0.0))
+	var oob_record: Dictionary = oob_runner.build_verification_record()
+	var oob_verdict: Dictionary = ScoreVerifier.verify_run(oob_record)
+	_assert_eq(oob_record["status"], Scoring.STATUS_ABORTED, "Manual OOB flight must terminate as ABORTED")
+	_assert_eq(oob_verdict["verdict"], ScoreVerifier.RESULT_VERIFIED, "Manual OOB run must verify as VERIFIED")
+
+	var timeout_runner = SimState.new()
+	_assert_true(timeout_runner.start("takeoff_obstacle", 3037)["ok"], "Manual timeout start")
+	for _t in range(LevelDefinitions.MAX_TICKS + 1):
+		if timeout_runner.status != Scoring.STATUS_RUNNING:
+			break
+		timeout_runner.step_with_command(ThrusterCommand.zero())
+	var timeout_record: Dictionary = timeout_runner.build_verification_record()
+	var timeout_verdict: Dictionary = ScoreVerifier.verify_run(timeout_record)
+	_assert_eq(timeout_record["status"], Scoring.STATUS_ABORTED, "Manual 7200-tick idle run must abort on timeout")
+	_assert_eq(int(timeout_record["tick"]), LevelDefinitions.MAX_TICKS, "Manual timeout must terminate exactly at MAX_TICKS")
+	_assert_eq(timeout_verdict["verdict"], ScoreVerifier.RESULT_VERIFIED, "Manual timeout run must verify as VERIFIED")
+
+	# Arrange & Act 2c: Autopilot post-limit VM guard (must not invoke VM at tick >= MAX_TICKS)
+	var post_limit_script: String = """
+let calls = 0.0
+fn on_tick() {
+	calls = calls + 1.0
+	if tick >= 7200.0 {
+		let boom = 1.0 / 0.0
+	}
+	set_thrust(0.0, 0.0, 0.0, 0.0, 0.0)
+}
+"""
+	var limit_runner = SimState.new()
+	_assert_true(limit_runner.start("takeoff_obstacle", 3037, post_limit_script)["ok"], "Post-limit VM guard start")
+	for _t in range(LevelDefinitions.MAX_TICKS + 5):
+		limit_runner.step_with_script()
+	_assert_eq(limit_runner.status, Scoring.STATUS_ABORTED, "Idle autopilot must abort at MAX_TICKS")
+	_assert_eq(limit_runner.vm.get_total_fault_count(), 0, "VM must not execute on post-timeout tick >= 7200")
+	_assert_near(float(limit_runner.vm.get_persistent_vars().get("calls", 0.0)), float(LevelDefinitions.MAX_TICKS), 1e-6, "VM must execute exactly MAX_TICKS times")
+
+	# Act & Assert 3: Tampered & malformed fields must produce MISMATCH
 	var tampered_auto_score: Dictionary = auto_record.duplicate(true)
 	tampered_auto_score["score"] = int(auto_record["score"]) + 1
 	_assert_eq(ScoreVerifier.verify_run(tampered_auto_score)["verdict"], ScoreVerifier.RESULT_MISMATCH, "Tampered autopilot score -> MISMATCH")
@@ -888,6 +934,36 @@ func _test_score_verification_verified_and_mismatch() -> void:
 	tampered_seed["seed"] = 9999
 	_assert_eq(ScoreVerifier.verify_run(tampered_seed)["verdict"], ScoreVerifier.RESULT_MISMATCH, "Mismatched seed -> MISMATCH")
 
+	# Hardened boundary checks: RUNNING status, negative seed alias, tampered hull_damage, NaN fuel, non-numeric ints, padded log
+	var incomplete_runner = SimState.new()
+	incomplete_runner.start("calibration", 1001)
+	for _t in range(10):
+		incomplete_runner.step_with_command(ThrusterCommand.zero())
+	var running_rec: Dictionary = incomplete_runner.build_verification_record()
+	_assert_eq(ScoreVerifier.verify_run(running_rec)["verdict"], ScoreVerifier.RESULT_MISMATCH, "Incomplete STATUS_RUNNING record -> MISMATCH")
+
+	var neg_seed_rec: Dictionary = auto_record.duplicate(true)
+	neg_seed_rec["seed"] = -1
+	_assert_eq(ScoreVerifier.verify_run(neg_seed_rec)["verdict"], ScoreVerifier.RESULT_MISMATCH, "Negative seed=-1 alias -> MISMATCH")
+
+	var tampered_hull: Dictionary = manual_record.duplicate(true)
+	tampered_hull["hull_damage"] = float(manual_record["hull_damage"]) + 5.0
+	_assert_eq(ScoreVerifier.verify_run(tampered_hull)["verdict"], ScoreVerifier.RESULT_MISMATCH, "Tampered hull_damage -> MISMATCH")
+
+	var nan_fuel_rec: Dictionary = manual_record.duplicate(true)
+	nan_fuel_rec["fuel_remaining"] = NAN
+	_assert_eq(ScoreVerifier.verify_run(nan_fuel_rec)["verdict"], ScoreVerifier.RESULT_MISMATCH, "NaN fuel_remaining -> MISMATCH")
+
+	var string_score_rec: Dictionary = auto_record.duplicate(true)
+	string_score_rec["score"] = "abc"
+	_assert_eq(ScoreVerifier.verify_run(string_score_rec)["verdict"], ScoreVerifier.RESULT_MISMATCH, "Non-numeric string score -> MISMATCH")
+
+	var padded_log_rec: Dictionary = manual_record.duplicate(true)
+	var padded_log: Array = padded_log_rec["input_log"].duplicate(true)
+	padded_log.append(ThrusterCommand.zero())
+	padded_log_rec["input_log"] = padded_log
+	_assert_eq(ScoreVerifier.verify_run(padded_log_rec)["verdict"], ScoreVerifier.RESULT_MISMATCH, "Padded trailing manual input_log -> MISMATCH")
+
 	# Negative contract checks: missing script, missing input_log, unknown level
 	var missing_script: Dictionary = auto_record.duplicate(true)
 	missing_script["script"] = ""
@@ -900,6 +976,88 @@ func _test_score_verification_verified_and_mismatch() -> void:
 	var bad_level: Dictionary = auto_record.duplicate(true)
 	bad_level["level_id"] = "nonexistent"
 	_assert_eq(ScoreVerifier.verify_run(bad_level)["verdict"], ScoreVerifier.RESULT_MISMATCH, "Unknown level_id -> MISMATCH")
+
+
+func _test_obstacle_low_bounce_never_ejects_subterranean() -> void:
+	# Arrange: Graze lower corner of ground-anchored hgate1_lower on Level 4 at survivable speed with pen_y < pen_x
+	var runner = SimState.new()
+	_assert_true(runner.start("triple_gate", 4049)["ok"], "Level 4 start for low-obstacle bounce test")
+	var lower_obs: Dictionary = {}
+	for obs in runner.level["obstacles"]:
+		if str(obs.get("id", "")) == "hgate1_lower":
+			lower_obs = obs
+			break
+	_assert_true(not lower_obs.is_empty(), "Level 4 must contain hgate1_lower")
+	if lower_obs.is_empty():
+		return
+
+	var obs_cx: float = float(lower_obs["center_x"])
+	var obs_cy: float = float(lower_obs["center_y"])
+	var obs_hw: float = float(lower_obs["width"]) * 0.5
+	var obs_hh: float = float(lower_obs["height"]) * 0.5
+	var obs_bottom: float = obs_cy - obs_hh
+	var ground_y: float = SimState.sample_terrain_height_at(obs_cx, runner.level)
+
+	# Place lander near lower-left corner below obstacle center so pen_y (2.0) < pen_x (10.0)
+	var test_aero_x: float = obs_cx - obs_hw - SimState.LANDER_HALF_WIDTH + 10.0
+	var test_aero_y: float = obs_bottom - SimState.LANDER_HALF_HEIGHT + 2.0
+	# Keep starting feet slightly above ground while overlapping obstacle base
+	test_aero_y = maxf(test_aero_y, ground_y + SimState.LANDER_HALF_HEIGHT + 1.0)
+	runner.godot_pos = SimState.aero_to_godot_pos(Vector2(test_aero_x, test_aero_y))
+	runner.godot_vel = Vector2(2.0, 0.0)
+	runner.liftoff_state = Scoring.LIFTOFF_CLEARED
+
+	# Act: Step one tick so obstacle collision resolves
+	runner.step_with_command(ThrusterCommand.create(0.32, 0.0, 0.0, 0.0, 0.0))
+	var post_aero: Vector2 = SimState.godot_to_aero_pos(runner.godot_pos)
+	var post_ground: float = SimState.sample_terrain_height_at(post_aero.x, runner.level)
+	var post_tel: Dictionary = runner._sample_telemetry()
+
+	# Assert: Lander feet stay at or above terrain (never pushed subterranean) and altitude stays valid
+	_assert_true(
+		(post_aero.y - SimState.LANDER_HALF_HEIGHT) >= (post_ground - 1e-3),
+		"Low obstacle bounce must never push lander feet underground (foot_y=%.2f, ground=%.2f)" % [post_aero.y - SimState.LANDER_HALF_HEIGHT, post_ground]
+	)
+	_assert_true(float(post_tel["altitude"]) < 1000.0, "Post-bounce altitude raycast must remain valid above terrain")
+
+
+func _test_vm_fault_sequence_beyond_ring_capacity() -> void:
+	# Arrange: Script faults on line 3 for ticks 0..69 and on line 5 for ticks 70..79 (80 total faults > 64 cap)
+	var multi_fault_script: String = """fn on_tick() {
+	if tick < 70.0 {
+		let a = 1.0 / 0.0
+	} else {
+		let b = sqrt(-1.0)
+	}
+	set_thrust(0.0, 0.0, 0.0, 0.0, 0.0)
+}
+"""
+	var ctrl: Node2D = SimController.new()
+	# Verify unstarted preview returns MISMATCH on verify_last_run()
+	_assert_true(ctrl.preview_level("calibration", 1001, SimController.MODE_AUTOPILOT)["ok"], "Preview succeeds")
+	_assert_eq(ctrl.verify_last_run()["verdict"], ScoreVerifier.RESULT_MISMATCH, "verify_last_run on unstarted preview must return MISMATCH")
+
+	var emitted_faults: Array[Dictionary] = []
+	ctrl.vm_fault_recorded.connect(func(f: Dictionary): emitted_faults.append(f))
+	_assert_true(ctrl.start_run("takeoff_obstacle", 3037, SimController.MODE_AUTOPILOT, multi_fault_script)["ok"], "Fault script starts cleanly")
+
+	# Act: Step 80 ticks
+	for _t in range(80):
+		ctrl.step_one_tick()
+
+	var summary: Dictionary = ctrl.get_run_summary()
+	var fault_log: Array[Dictionary] = ctrl.get_fault_log()
+
+	# Assert: Signal emitted for all 80 faults, ring buffer bounded at 64, fault_count reports 80, latest line is 5
+	_assert_eq(emitted_faults.size(), 80, "vm_fault_recorded must continue emitting past 64-entry ring cap")
+	_assert_eq(fault_log.size(), 64, "VM fault ring buffer must stay bounded at 64 entries")
+	_assert_eq(int(summary["fault_count"]), 80, "Summary fault_count must report total fault count (80)")
+	if not emitted_faults.is_empty():
+		var last_emitted: Dictionary = emitted_faults[emitted_faults.size() - 1]
+		_assert_eq(int(last_emitted["seq"]), 80, "Monotonic fault seq must reach 80")
+		_assert_eq(int(last_emitted["line"]), 5, "Latest emitted fault line after tick 70 must update to line 5")
+		_assert_eq(str(last_emitted["code"]), "NAN_INF", "Latest emitted fault code must update to NAN_INF")
+	ctrl.free()
 
 
 func _test_determinism_two_run_hash_check() -> void:

@@ -102,7 +102,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: [tier1, tier3_sdet]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository

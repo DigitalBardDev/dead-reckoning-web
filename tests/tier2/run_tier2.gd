@@ -18,9 +18,9 @@ const MAX_MS_PER_FUZZ_CASE: int = 500
 # Unified closed-loop PID/PD oracle script in the custom DSL handling:
 # - Level 1 (1g, 0 wind, pronounced elevation ridges)
 # - Level 2 (3g, steady crosswind breeze)
-# - Level 3 (1.5g, launch-pad liftoff -> climb -> obstacle maneuver -> localized pad wind)
+# - Level 3 (1.5g, launch-pad liftoff -> obstacle gate/spire -> localized pad wind)
+# - Level 4 (1.5g, launch-pad liftoff -> overhead vertical gate -> dual horizontal gates -> localized pad wind)
 const ORACLE_AUTOPILOT_SCRIPT: String = """
-let climbed = false
 let started_on_ground = false
 let checked_start = false
 
@@ -33,30 +33,59 @@ fn on_tick() {
 	}
 
 	let abs_dx = abs(dx_to_pad)
-	let target_vy = -2.1
+	let target_vy = -2.4
 	let target_vx = 0.0
 
 	if started_on_ground {
-		# Level 3 launch-pad liftoff -> obstacle corridor -> target pad landing
-		let cruise_y = pad_y + 245.0
-		if pos_y >= cruise_y - 16.0 {
-			climbed = true
-		}
-		if not climbed {
-			target_vy = clamp((cruise_y - pos_y) * 0.35, -8.0, 36.0)
-			target_vx = 0.0
-		} elif abs_dx > 36.0 {
-			target_vy = clamp((cruise_y - pos_y) * 0.45, -14.0, 16.0)
-			let max_vx = 48.0
-			if abs_dx < 110.0 {
-				max_vx = 16.0
+		if vgate_dist < 999.0 {
+			# Overhead vertical gate traversal (Level 4)
+			target_vx = clamp(vgate_dx * 0.55, -20.0, 20.0)
+			if abs(vgate_dx) < 22.0 {
+				target_vy = 34.0
+			} elif vgate_dist < 50.0 {
+				target_vy = 2.0
+			} else {
+				target_vy = 16.0
 			}
-			target_vx = clamp(dx_to_pad * 0.36, -max_vx, max_vx)
+		} elif obstacle_dist < 999.0 {
+			# Horizontal gates and spires (Levels 3 & 4)
+			target_vy = clamp(obstacle_gap_dy * 0.52, -26.0, 32.0)
+
+			if abs(obstacle_gap_dy) < 28.0 and lidar_x > 55.0 {
+				let max_vx = 52.0
+				if obstacle_dist < 85.0 {
+					max_vx = 38.0
+				}
+				if abs_dx < 110.0 {
+					max_vx = min(max_vx, 18.0)
+				}
+				target_vx = clamp(dx_to_pad * 0.42, -max_vx, max_vx)
+			} elif obstacle_dist < 155.0 or lidar_x < 105.0 {
+				target_vx = clamp(dx_to_pad * 0.05, -4.0, 4.0)
+			} else {
+				target_vx = clamp(dx_to_pad * 0.24, -26.0, 26.0)
+			}
+
+			if lidar_down < 36.0 {
+				target_vy = max(target_vy, 14.0)
+			}
+			if lidar_up < 32.0 {
+				target_vy = min(target_vy, -12.0)
+			}
+		} elif abs_dx > 36.0 {
+			# Cleared all obstacles -> smooth braking approach to target pad
+			target_vx = clamp(dx_to_pad * 0.24, -44.0, 44.0)
+			let desired_dy = -85.0
+			target_vy = clamp((dy_to_pad - desired_dy) * 0.28, -22.0, 16.0)
+			if lidar_down < 50.0 {
+				target_vy = max(target_vy, 12.0)
+			}
 		} else {
-			target_vx = clamp(dx_to_pad * 0.28, -8.0, 8.0)
-			if altitude > 85.0 {
-				target_vy = -28.0
-			} elif altitude > 22.0 {
+			# Final controlled touchdown on target pad
+			target_vx = clamp(dx_to_pad * 0.30, -9.0, 9.0)
+			if lidar_down > 75.0 {
+				target_vy = -24.0
+			} elif lidar_down > 25.0 {
 				target_vy = -9.5
 			} else {
 				target_vy = -2.4
@@ -91,9 +120,9 @@ fn on_tick() {
 	}
 
 	let hover_up = (-gravity * mass - wind_y) / max_thrust_up
-	let up_cmd = clamp(hover_up + (target_vy - vy) * 0.28, 0.0, 1.0)
+	let up_cmd = clamp(hover_up + (target_vy - vy) * 0.30, 0.0, 1.0)
 
-	let lat_accel = (target_vx - vx) * 2.0 - (wind_x / mass)
+	let lat_accel = (target_vx - vx) * 2.15 - (wind_x / mass)
 	let lat_norm = (lat_accel * mass) / max_thrust_lat
 	let right_cmd = clamp(lat_norm, 0.0, 1.0)
 	let left_cmd = clamp(-lat_norm, 0.0, 1.0)
@@ -133,7 +162,7 @@ func _process(_delta: float) -> bool:
 
 
 func _run_solvability_oracle() -> void:
-	print("[TIER2][ORACLE] Starting 100-seed solvability oracle across Levels 1..3...")
+	print("[TIER2][ORACLE] Starting 100-seed solvability oracle across Levels 1..4...")
 	var compiled: Dictionary = Compiler.compile(ORACLE_AUTOPILOT_SCRIPT)
 	if not compiled["ok"]:
 		_failures.append("Oracle autopilot script failed to compile: %s" % str(compiled["errors"]))
@@ -155,7 +184,7 @@ func _run_solvability_oracle() -> void:
 		var score_min: int = 1000
 		var score_max: int = 0
 		var fuel_sum: float = 0.0
-		var fuel_min: float = SimState.INITIAL_FUEL
+		var fuel_min: float = 100.0
 		var fuel_max: float = 0.0
 
 		for s in range(1, ORACLE_SEEDS_PER_LEVEL + 1):
@@ -184,11 +213,12 @@ func _run_solvability_oracle() -> void:
 			var summary: Dictionary = runner.get_summary()
 			var st: String = str(summary["status"])
 			var sc: int = int(summary["score"])
-			var fl: float = float(summary["fuel"])
+			var init_fl: float = maxf(1e-6, float(summary["initial_fuel"]))
+			var fl_pct: float = clampf((float(summary["fuel"]) / init_fl) * 100.0, 0.0, 100.0)
 
-			if level_id == "takeoff_obstacle" and st == Scoring.STATUS_LANDED:
+			if bool(runner.level.get("starts_on_launch_pad", false)) and st == Scoring.STATUS_LANDED:
 				if str(summary["liftoff_state"]) != Scoring.LIFTOFF_CLEARED:
-					_failures.append("Level 3 seed %d reported LANDED without CLEARED liftoff state!" % s)
+					_failures.append("%s seed %d reported LANDED without CLEARED liftoff state!" % [level_id, s])
 
 			match st:
 				Scoring.STATUS_LANDED:
@@ -200,9 +230,9 @@ func _run_solvability_oracle() -> void:
 					score_sum += float(sc)
 					score_min = mini(score_min, sc)
 					score_max = maxi(score_max, sc)
-					fuel_sum += fl
-					fuel_min = minf(fuel_min, fl)
-					fuel_max = maxf(fuel_max, fl)
+					fuel_sum += fl_pct
+					fuel_min = minf(fuel_min, fl_pct)
+					fuel_max = maxf(fuel_max, fl_pct)
 				Scoring.STATUS_DESTROYED:
 					destroyed += 1
 				_:

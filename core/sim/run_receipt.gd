@@ -85,16 +85,16 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 
 	# 1. Bare integer seed (uses current/fallback level)
 	if _is_non_negative_int(trimmed):
-		var seed_only: int = int(trimmed)
-		if seed_only < MIN_SEED or seed_only > MAX_SEED:
-			return {"ok": false, "error": "Seed %d is out of allowed range [%d, %d]." % [seed_only, MIN_SEED, MAX_SEED]}
+		var seed_only_res: Dictionary = _parse_seed_int(trimmed)
+		if not seed_only_res["ok"]:
+			return seed_only_res
 		var resolved_fb: String = LevelDefinitions.resolve_level_id(fallback_level_id)
 		if resolved_fb.is_empty():
 			return {"ok": false, "error": "Seed '%s' requires a valid level_id." % trimmed}
 		return {
 			"ok": true,
 			"level_id": resolved_fb,
-			"seed": seed_only,
+			"seed": int(seed_only_res["value"]),
 			"mode": "",
 			"run_hash": "",
 			"source_kind": "seed",
@@ -154,17 +154,15 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 		var canonical: String = LevelDefinitions.resolve_level_id(parsed_level if not parsed_level.is_empty() else fallback_level_id)
 		if canonical.is_empty():
 			return {"ok": false, "error": "Unknown level_id '%s' in receipt." % parsed_level}
-		if not _is_non_negative_int(parsed_seed_str):
-			return {"ok": false, "error": "Missing or invalid numeric seed '%s' in receipt." % parsed_seed_str}
-		var seed_val: int = int(parsed_seed_str)
-		if seed_val < MIN_SEED or seed_val > MAX_SEED:
-			return {"ok": false, "error": "Seed %d is out of allowed range [%d, %d]." % [seed_val, MIN_SEED, MAX_SEED]}
+		var seed_res: Dictionary = _parse_seed_int(parsed_seed_str)
+		if not seed_res["ok"]:
+			return seed_res
 		if not parsed_mode.is_empty() and parsed_mode != "manual" and parsed_mode != "autopilot":
-			parsed_mode = ""
+			return {"ok": false, "error": "Unsupported mode '%s' in receipt." % parsed_mode}
 		return {
 			"ok": true,
 			"level_id": canonical,
-			"seed": seed_val,
+			"seed": int(seed_res["value"]),
 			"mode": parsed_mode,
 			"run_hash": parsed_hash,
 			"source_kind": "receipt",
@@ -178,13 +176,13 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 				var left_id: String = LevelDefinitions.resolve_level_id(pieces[0].strip_edges())
 				var right_seed: String = pieces[1].strip_edges()
 				if not left_id.is_empty() and _is_non_negative_int(right_seed):
-					var s_val: int = int(right_seed)
-					if s_val < MIN_SEED or s_val > MAX_SEED:
-						return {"ok": false, "error": "Seed %d is out of allowed range [%d, %d]." % [s_val, MIN_SEED, MAX_SEED]}
+					var pair_seed_res: Dictionary = _parse_seed_int(right_seed)
+					if not pair_seed_res["ok"]:
+						return pair_seed_res
 					return {
 						"ok": true,
 						"level_id": left_id,
-						"seed": s_val,
+						"seed": int(pair_seed_res["value"]),
 						"mode": "",
 						"run_hash": "",
 						"source_kind": "challenge",
@@ -208,6 +206,20 @@ static func _split_key_value(line: String) -> Dictionary:
 		return {}
 	var val: String = line.substr(split_idx + 1).strip_edges()
 	return {"key": key, "value": val}
+
+
+static func _parse_seed_int(text: String) -> Dictionary:
+	if not _is_non_negative_int(text):
+		return {"ok": false, "error": "Missing or invalid numeric seed '%s'." % text}
+	var trimmed_zeros: String = text.lstrip("0")
+	if trimmed_zeros.is_empty():
+		trimmed_zeros = "0"
+	if trimmed_zeros.length() > 7:
+		return {"ok": false, "error": "Seed '%s' exceeds allowed range [%d, %d]." % [text.substr(0, 24), MIN_SEED, MAX_SEED]}
+	var seed_val: int = int(trimmed_zeros)
+	if seed_val < MIN_SEED or seed_val > MAX_SEED:
+		return {"ok": false, "error": "Seed %d is out of allowed range [%d, %d]." % [seed_val, MIN_SEED, MAX_SEED]}
+	return {"ok": true, "value": seed_val}
 
 
 static func _is_non_negative_int(text: String) -> bool:

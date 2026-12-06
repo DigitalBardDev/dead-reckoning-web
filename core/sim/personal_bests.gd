@@ -134,7 +134,13 @@ func record_run(summary: Dictionary, verification: Dictionary = {}) -> Dictionar
 
 	var seed_val: int = int(summary.get("seed", 0))
 	var ver_dict: Dictionary = verification if not verification.is_empty() else summary.get("verification", {})
-	var verdict: String = str(ver_dict.get("verdict", "UNVERIFIED"))
+	var verdict: String = str(ver_dict.get("verdict", "UNVERIFIED")).to_upper()
+	if verdict == "MISMATCH":
+		return {
+			"recorded": false,
+			"is_new_level_best": false,
+			"is_new_seed_best": false,
+		}
 	var ticks: int = int(summary.get("tick", 0))
 	var candidate: Dictionary = {
 		"level_id": canonical_id,
@@ -217,6 +223,13 @@ func format_best_summary(level_id: String, mode: String, seed_val: int) -> Strin
 
 
 static func _is_better_entry(candidate: Dictionary, existing: Dictionary) -> bool:
+	var cand_ver: bool = bool(candidate.get("verified", false))
+	var cur_ver: bool = bool(existing.get("verified", false))
+	if cur_ver and not cand_ver:
+		return false
+	if cand_ver and not cur_ver:
+		return true
+
 	var cand_score: int = int(candidate.get("best_score", 0))
 	var cur_score: int = int(existing.get("best_score", 0))
 	if cand_score != cur_score:
@@ -232,7 +245,7 @@ static func _is_better_entry(candidate: Dictionary, existing: Dictionary) -> boo
 	if absf(cand_fuel - cur_fuel) > 1e-4:
 		return cand_fuel > cur_fuel
 
-	return bool(candidate.get("verified", false)) and not bool(existing.get("verified", false))
+	return false
 
 
 static func _sanitize_entry(raw: Variant) -> Dictionary:
@@ -260,7 +273,13 @@ static func _sanitize_entry(raw: Variant) -> Dictionary:
 	var ticks: int = int(d["fewest_ticks"])
 	if ticks < 0:
 		return {}
+	var raw_verdict: String = str(d.get("verdict", "")).to_upper()
+	if raw_verdict == "MISMATCH":
+		return {}
 	var verified: bool = bool(d.get("verified", false))
+	var final_verdict: String = raw_verdict if not raw_verdict.is_empty() else ("VERIFIED" if verified else "UNVERIFIED")
+	if final_verdict == "VERIFIED":
+		verified = true
 	return {
 		"level_id": canonical,
 		"mode": mode,
@@ -272,6 +291,6 @@ static func _sanitize_entry(raw: Variant) -> Dictionary:
 		"initial_fuel": snappedf(float(d.get("initial_fuel", 100.0)), 0.01),
 		"hull_damage": snappedf(float(d["hull_damage"]), 0.01),
 		"verified": verified,
-		"verdict": str(d.get("verdict", "VERIFIED" if verified else "UNVERIFIED")),
+		"verdict": final_verdict,
 		"run_hash": str(d.get("run_hash", "")),
 	}

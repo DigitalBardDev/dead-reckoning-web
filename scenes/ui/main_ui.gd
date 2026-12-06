@@ -33,6 +33,7 @@ var _highlighted_error_lines: Array[int] = []
 var _last_seen_debug_seq: int = 0
 var _last_summary: Dictionary = {}
 var _last_verification: Dictionary = {}
+var _last_pb_result: Dictionary = {}
 var _last_copied_receipt: String = ""
 
 # UI node references
@@ -152,6 +153,10 @@ func get_pad_indicator_state() -> Dictionary:
 
 func get_console_lines() -> Array[String]:
 	return _console_lines.duplicate()
+
+
+func get_highlighted_error_lines() -> Array[int]:
+	return _highlighted_error_lines.duplicate()
 
 
 func get_personal_bests():
@@ -712,14 +717,13 @@ func _on_default_seed_pressed() -> void:
 
 func _on_randomize_seed_pressed() -> void:
 	_current_seed = _seed_rng.randi_range(1, 999999)
-	_seed_spin.value = _current_seed
+	_seed_spin.set_value_no_signal(_current_seed)
 	_preview_current_selection()
 
 
 func _on_mode_selected(index: int) -> void:
 	_current_mode = SimControllerScript.MODE_MANUAL if index == 0 else SimControllerScript.MODE_AUTOPILOT
-	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
-	_refresh_personal_best_label()
+	_preview_current_selection()
 
 
 func _on_load_receipt_pressed() -> void:
@@ -807,6 +811,8 @@ func _on_launch_pressed() -> void:
 func _start_active_run() -> Dictionary:
 	_summary_modal.visible = false
 	_last_summary.clear()
+	_last_verification.clear()
+	_last_pb_result.clear()
 	_clear_error_highlights()
 	_last_seen_debug_seq = 0
 	_set_paused(false)
@@ -854,9 +860,6 @@ func _set_sim_speed(speed: float) -> void:
 
 
 func _on_reset_pressed() -> void:
-	_set_paused(false)
-	_summary_modal.visible = false
-	_last_summary.clear()
 	_preview_current_selection()
 
 
@@ -867,11 +870,16 @@ func _on_next_level_pressed() -> void:
 		_current_level_id = _level_ids[idx + 1]
 		_current_seed = LevelDefinitions.get_default_seed(_current_level_id)
 		_seed_spin.set_value_no_signal(_current_seed)
-	_summary_modal.visible = false
 	_preview_current_selection()
 
 
 func _preview_current_selection() -> void:
+	_set_paused(false)
+	if _summary_modal != null:
+		_summary_modal.visible = false
+	_last_summary.clear()
+	_last_verification.clear()
+	_last_pb_result.clear()
 	_sim_controller.preview_level(_current_level_id, _current_seed, _current_mode)
 	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
 	_refresh_personal_best_label()
@@ -1010,8 +1018,9 @@ func _on_run_finished(summary: Dictionary) -> void:
 	_update_verification_badge(ver)
 
 	var pb_res: Dictionary = _personal_bests.record_run(_last_summary, _last_verification)
+	_last_pb_result = pb_res.duplicate(true)
 	_refresh_personal_best_label()
-	_update_summary_pb_label(pb_res)
+	_update_summary_pb_label(_last_pb_result)
 
 	var full_hash: String = str(summary.get("run_hash", summary.get("hash", "")))
 	var ticks: int = int(summary.get("tick", 0))
@@ -1113,8 +1122,13 @@ func verify_last_run_inline() -> Dictionary:
 	_update_verification_badge(verdict)
 	if not _last_summary.is_empty():
 		var pb_res: Dictionary = _personal_bests.record_run(_last_summary, _last_verification)
+		var display_pb: Dictionary = pb_res.duplicate(true)
+		if str(verdict.get("verdict", "")) == "VERIFIED":
+			display_pb["is_new_level_best"] = bool(pb_res.get("is_new_level_best", false)) or bool(_last_pb_result.get("is_new_level_best", false))
+			display_pb["is_new_seed_best"] = bool(pb_res.get("is_new_seed_best", false)) or bool(_last_pb_result.get("is_new_seed_best", false))
+		_last_pb_result = display_pb.duplicate(true)
 		_refresh_personal_best_label()
-		_update_summary_pb_label(pb_res)
+		_update_summary_pb_label(_last_pb_result)
 	var proof_line: String = RunReceipt.format_verification_proof(verdict, _last_summary)
 	_push_console("[VERIFY] %s" % proof_line)
 	return verdict

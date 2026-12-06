@@ -26,9 +26,10 @@ var _mode: String = MODE_MANUAL
 var _seed: int = 1001
 var _replay_log: Array[Dictionary] = []
 var _active: bool = false
-var _last_fault_count: int = 0
+var _last_seen_fault_seq: int = 0
 var _last_score_breakdown: Dictionary = {}
 var _last_verification: Dictionary = {}
+var _last_finished_record: Dictionary = {}
 
 
 func _ready() -> void:
@@ -47,9 +48,10 @@ func preview_level(level_id: String, run_seed: int = -1, mode: String = MODE_MAN
 	_seed = LevelDefinitions.get_default_seed(canonical_id) if run_seed < 0 else run_seed
 	_mode = mode
 	_active = false
-	_last_fault_count = 0
+	_last_seen_fault_seq = 0
 	_last_score_breakdown = {}
 	_last_verification = {}
+	_last_finished_record = {}
 
 	var start_res: Dictionary = _sim.start(canonical_id, _seed, "")
 	if not start_res["ok"]:
@@ -79,9 +81,10 @@ func start_run(
 	_seed = LevelDefinitions.get_default_seed(canonical_id) if run_seed < 0 else run_seed
 	_mode = mode
 	_replay_log = replay_input_log.duplicate(true)
-	_last_fault_count = 0
+	_last_seen_fault_seq = 0
 	_last_score_breakdown = {}
 	_last_verification = {}
+	_last_finished_record = {}
 
 	var script_for_sim: String = script_source if _mode == MODE_AUTOPILOT else ""
 	var start_res: Dictionary = _sim.start(canonical_id, _seed, script_for_sim)
@@ -98,7 +101,23 @@ func start_run(
 	return {"ok": true}
 
 
+func _is_text_input_focused() -> bool:
+	var vp: Viewport = get_viewport()
+	if vp != null:
+		var focus_owner: Control = vp.gui_get_focus_owner()
+		if (focus_owner is TextEdit) or (focus_owner is LineEdit):
+			return true
+	var tree: SceneTree = get_tree()
+	if tree != null and tree.root != null:
+		var root_focus: Control = tree.root.gui_get_focus_owner()
+		if (root_focus is TextEdit) or (root_focus is LineEdit):
+			return true
+	return false
+
+
 func is_fine_thrust_limiter_active() -> bool:
+	if _is_text_input_focused():
+		return false
 	return Input.is_action_pressed("fine_thrust") or Input.is_key_pressed(KEY_SHIFT)
 
 
@@ -109,21 +128,26 @@ func step_one_tick() -> void:
 	var raw_cmd: Dictionary = ThrusterCommand.zero()
 	match _mode:
 		MODE_MANUAL:
-			raw_cmd = ThrusterCommand.from_manual_inputs(
-				Input.is_action_pressed("thrust_up"),
-				Input.is_action_pressed("thrust_left"),
-				Input.is_action_pressed("thrust_right"),
-				Input.is_action_pressed("rot_cw"),
-				Input.is_action_pressed("rot_ccw"),
-				is_fine_thrust_limiter_active()
-			)
+			if _is_text_input_focused():
+				raw_cmd = ThrusterCommand.zero()
+			else:
+				raw_cmd = ThrusterCommand.from_manual_inputs(
+					Input.is_action_pressed("thrust_up"),
+					Input.is_action_pressed("thrust_left"),
+					Input.is_action_pressed("thrust_right"),
+					Input.is_action_pressed("rot_cw"),
+					Input.is_action_pressed("rot_ccw"),
+					is_fine_thrust_limiter_active()
+				)
 			_sim.step_with_command(raw_cmd)
 		MODE_AUTOPILOT:
 			_sim.step_with_script()
 			var faults: Array[Dictionary] = _sim.vm.get_fault_log()
-			if faults.size() > _last_fault_count:
-				_last_fault_count = faults.size()
-				vm_fault_recorded.emit(faults[faults.size() - 1])
+			for entry in faults:
+				var seq: int = int(entry.get("seq", 0))
+				if seq > _last_seen_fault_seq:
+					_last_seen_fault_seq = seq
+					vm_fault_recorded.emit(entry)
 			raw_cmd = _sim.vm.get_last_thrust()
 		MODE_REPLAY:
 			if _sim.tick < _replay_log.size():
@@ -144,8 +168,10 @@ func step_one_tick() -> void:
 
 
 func verify_last_run() -> Dictionary:
-	var record: Dictionary = build_verification_record()
-	_last_verification = ScoreVerifier.verify_run(record)
+	if _last_finished_record.is_empty():
+		_last_verification = ScoreVerifier.verify_run({})
+		return _last_verification.duplicate(true)
+	_last_verification = ScoreVerifier.verify_run(_last_finished_record)
 	return _last_verification.duplicate(true)
 
 
@@ -248,7 +274,7 @@ func get_run_summary() -> Dictionary:
 	summary["level_name"] = str(_sim.level.get("display_name", ""))
 	summary["display_status"] = display_status
 	summary["score_breakdown"] = breakdown
-	summary["fault_count"] = _sim.vm.get_fault_log().size()
+	summary["fault_count"] = _sim.vm.get_total_fault_count()
 	summary["last_fault"] = _sim.vm.get_last_fault()
 	summary["verification"] = _last_verification.duplicate(true)
 	return summary
@@ -279,7 +305,8 @@ func _conclude_run() -> void:
 		)
 	if _lander != null:
 		_lander.freeze_lander()
-	_last_verification = ScoreVerifier.verify_run(build_verification_record())
+	_last_finished_record = build_verification_record()
+	_last_verification = ScoreVerifier.verify_run(_last_finished_record)
 	run_finished.emit(get_run_summary())
 
 

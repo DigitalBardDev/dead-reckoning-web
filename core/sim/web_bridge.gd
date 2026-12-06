@@ -126,7 +126,8 @@ func _install_js_qa_object() -> void:
 					try { return JSON.parse(raw); } catch (_) { return { ok: false, raw: raw }; }
 				},
 				start_run: function(level_id, seed, mode) {
-					var raw = window.__dr_cb_start_run(String(level_id || "calibration"), Number(seed || 1), String(mode || "autopilot"));
+					var s = (seed === undefined || seed === null || seed === "") ? -1 : Number(seed);
+					var raw = window.__dr_cb_start_run(String(level_id || "calibration"), s, String(mode || "autopilot"));
 					try { return JSON.parse(raw); } catch (_) { return { ok: false, raw: raw }; }
 				},
 				get_result: function() {
@@ -152,7 +153,19 @@ func _js_on_load_script(args: Array) -> String:
 
 func _js_on_start_run(args: Array) -> String:
 	var level_id: String = str(args[0]) if args.size() > 0 else "calibration"
-	var seed_val: int = int(args[1]) if args.size() > 1 else 1
+	var seed_val: int = -1
+	if args.size() > 1 and args[1] != null:
+		var raw_seed: Variant = args[1]
+		var t: int = typeof(raw_seed)
+		if t == TYPE_INT:
+			seed_val = int(raw_seed)
+		elif t == TYPE_FLOAT:
+			var f: float = raw_seed
+			if not is_finite(f) or floor(f) != f:
+				return JSON.stringify({"ok": false, "error": "Invalid non-integral seed value."})
+			seed_val = int(f)
+		else:
+			return JSON.stringify({"ok": false, "error": "Invalid seed type."})
 	var mode: String = str(args[2]) if args.size() > 2 else "autopilot"
 	return JSON.stringify(qa_start_run(level_id, seed_val, mode))
 

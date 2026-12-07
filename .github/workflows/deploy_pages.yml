@@ -1,0 +1,115 @@
+name: Deploy Web Build to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+env:
+  GODOT_VERSION: "4.7.1-stable"
+  GODOT_TEMPLATE_DIR: "4.7.1.stable"
+
+jobs:
+  build:
+    name: Export Playable Web Build (COOP/COEP)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Lint repository filenames (lowercase snake_case)
+        run: python3 tools/lint_filenames.py
+
+      - name: Cache Godot headless binary
+        id: cache-godot-pages
+        uses: actions/cache@v4.2.3
+        with:
+          path: ~/.local/share/godot-ci
+          key: godot-linux-x86_64-${{ env.GODOT_VERSION }}
+
+      - name: Download pinned Godot binary
+        if: steps.cache-godot-pages.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.local/share/godot-ci
+          ZIP_NAME="Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/${ZIP_NAME}"
+          curl -fSL "$URL" -o "/tmp/${ZIP_NAME}"
+          unzip -q -o "/tmp/${ZIP_NAME}" -d ~/.local/share/godot-ci
+          chmod +x ~/.local/share/godot-ci/"Godot_v${GODOT_VERSION}_linux.x86_64"
+          rm -f "/tmp/${ZIP_NAME}"
+
+      - name: Run Tier 1 headless gate before publishing
+        run: |
+          set -euo pipefail
+          GODOT_BIN="$HOME/.local/share/godot-ci/Godot_v${GODOT_VERSION}_linux.x86_64"
+          "$GODOT_BIN" --headless --path . --script res://tests/tier1/run_tier1.gd
+
+      - name: Cache Godot export templates
+        id: cache-templates-pages
+        uses: actions/cache@v4.2.3
+        with:
+          path: ~/.local/share/godot/export_templates/${{ env.GODOT_TEMPLATE_DIR }}
+          key: godot-templates-${{ env.GODOT_VERSION }}
+
+      - name: Download pinned Godot export templates
+        if: steps.cache-templates-pages.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TPZ_NAME="Godot_v${GODOT_VERSION}_export_templates.tpz"
+          URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/${TPZ_NAME}"
+          curl -fSL "$URL" -o "/tmp/${TPZ_NAME}"
+          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}"
+          unzip -q -o "/tmp/${TPZ_NAME}" -d /tmp/godot_tpl
+          mv /tmp/godot_tpl/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/"
+          rm -rf /tmp/godot_tpl "/tmp/${TPZ_NAME}"
+
+      - name: Export Godot Web build (Compatibility + SharedArrayBuffer)
+        run: |
+          set -euo pipefail
+          mkdir -p build/web
+          GODOT_BIN="$HOME/.local/share/godot-ci/Godot_v${GODOT_VERSION}_linux.x86_64"
+          "$GODOT_BIN" --headless --path . --export-release "Web" build/web/index.html
+
+      - name: Bundle COI service worker and .nojekyll for GitHub Pages
+        run: |
+          set -euo pipefail
+          python3 tools/web/prepare_github_pages.py build/web
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5.0.0
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3.0.1
+        with:
+          path: build/web
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy artifact to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4.0.5

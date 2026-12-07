@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -35,14 +36,47 @@ def is_valid_name(name: str, is_root_file: bool) -> bool:
     return bool(SNAKE_CASE_RE.match(name))
 
 
+def _get_gitignored_untracked_paths(root: Path) -> set[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain", "--ignored", "-uall"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return set()
+    if proc.returncode != 0:
+        return set()
+    ignored: set[str] = set()
+    for line in proc.stdout.splitlines():
+        if not line.startswith("!! "):
+            continue
+        raw = line[3:].strip()
+        if raw.startswith('"') and raw.endswith('"'):
+            raw = raw[1:-1]
+        ignored.add(raw.rstrip("/"))
+    return ignored
+
+
 def lint_repository(root: Path) -> list[str]:
     violations: list[str] = []
+    ignored_untracked = _get_gitignored_untracked_paths(root)
     for dirpath, dirnames, filenames in os.walk(root):
         current = Path(dirpath)
         rel_dir = current.relative_to(root)
 
         # Prune ignored directories in place so os.walk skips them.
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        pruned: list[str] = []
+        for d in sorted(dirnames):
+            if d in IGNORED_DIRS:
+                continue
+            rel_d = (rel_dir / d).as_posix()
+            if rel_d in ignored_untracked:
+                continue
+            pruned.append(d)
+        dirnames[:] = pruned
 
         for dirname in dirnames:
             if not is_valid_name(dirname, is_root_file=False):
@@ -51,9 +85,11 @@ def lint_repository(root: Path) -> list[str]:
 
         is_root = rel_dir == Path(".")
         for filename in sorted(filenames):
+            rel_f = filename if is_root else (rel_dir / filename).as_posix()
+            if rel_f in ignored_untracked:
+                continue
             if not is_valid_name(filename, is_root_file=is_root):
-                rel_path = (rel_dir / filename).as_posix()
-                violations.append(rel_path)
+                violations.append(rel_f)
 
     return violations
 

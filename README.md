@@ -1,12 +1,14 @@
 # Dead Reckoning
 
-Dead Reckoning is a deterministic 60 Hz 2D lander simulation and sandboxed bytecode virtual machine that executes user-authored flight-control scripts across headless CLI and WebAssembly environments with SHA-256 replay verification.
+[![CI](https://github.com/DigitalBardDev/dead-reckoning-web/actions/workflows/ci.yml/badge.svg)](https://github.com/DigitalBardDev/dead-reckoning-web/actions/workflows/ci.yml)
+
+Dead Reckoning is a deterministic 60 Hz 2D lander simulation, sandboxed bytecode virtual machine, and multi-tier verification harness that executes user-authored flight-control scripts across headless CLI and WebAssembly environments with SHA-256 replay verification.
 
 ## Overview
 
 ### The Business Case
 
-Executing untrusted, user-supplied control scripts inside a real-time browser or headless simulation introduces two common operational failures: malformed or infinite-looping code stalls the host process, and frame-rate or platform drift makes client-reported outcomes impossible to audit across environments. Dead Reckoning isolates user flight logic inside a custom gas-metered stack VM with per-tick transactional state rollback, runs physics on a fixed 60 Hz step driven by isolated SHA-256-seeded random streams, and re-simulates completed runs from tick 0 to verify exact state-hash parity before accepting a score.
+Executing untrusted, user-supplied control scripts inside a real-time browser or headless simulation introduces two common operational and quality-assurance failures: malformed or infinite-looping code stalls the host process, and frame-rate or platform drift makes client-reported outcomes impossible to reproduce and audit across environments. Dead Reckoning isolates user flight logic inside a custom gas-metered stack VM with per-tick transactional state rollback, drives physics on a fixed 60 Hz step with isolated SHA-256-seeded random streams, and gates every build through automated multi-tier verification—combining mutation fuzzing, seeded invariant oracles, headless replay auditing, and cross-platform WebAssembly-to-native parity checks.
 
 ### Tech Stack
 
@@ -15,6 +17,17 @@ Executing untrusted, user-supplied control scripts inside a real-time browser or
 - **JavaScript (Service Worker & `JavaScriptBridge`)** — Cross-Origin Isolation service worker (`tools/web/coi_serviceworker.js`) for static-host `SharedArrayBuffer` headers, DOM clipboard fallback modals, and browser QA automation hooks (`core/sim/web_bridge.gd`).
 - **TypeScript / Node.js 22.15 / Playwright 1.52.0** — Local `COOP`/`COEP` static HTTP test server (`tests/playwright/server.mjs`) and headless Chromium end-to-end parity suite (`tests/playwright/e2e.spec.ts`).
 - **GitHub Actions** — Multi-tier headless Linux verification pipeline (`.github/workflows/ci.yml`) and GitHub Pages build/deployment workflow (`.github/workflows/deploy_pages.yml`).
+
+## Verification & QA Architecture
+
+Quality assurance and deterministic reproducibility are built directly into both the runtime engine and the continuous integration pipeline:
+
+- **Tier 1 — Unit, Fault-Path & Baseline Gate (`tests/tier1/run_tier1.gd`, `tests/playwright/headless_baseline.gd`):** Runs on every push and pull request to validate engine settings, VM compile-time and runtime fault paths, physics and `ScoreVerifier` unit tests, UI wiring, and deterministic baselines across Levels 1, 3, and 4.
+- **Tier 2 — Seeded Oracle & Mutation Fuzzer (`tests/tier2/run_tier2.gd`):** Simulates 100 seeds per level requiring a `>= 98%` survival rate plus geometry invariant checks, and runs 1,000 seeded grammar/mutation fuzz cases (`60` ticks each with a `500 ms` per-case timeout guard).
+- **Tier 3 — SDET Sandboxing & Level 4 Gate (`tests/tier3/run_tier3.gd`):** Runs on every push and pull request to verify Level 4 triple-gate determinism and end-to-end script sandboxing under headless Linux execution with zero display-server dependencies.
+- **Playwright WebAssembly E2E Parity (`tests/playwright/e2e.spec.ts`, `tests/playwright/server.mjs`):** Serves `build/web` with `COOP`/`COEP` headers and verifies in headless Chromium that `window.crossOriginIsolated` is active and WebAssembly `run_hash`, tick count, and score match the native headless baseline.
+- **Runtime Replay Audit & Receipt Validation (`core/sim/score_verifier.gd`, `core/sim/run_receipt.gd`):** Re-simulates completed flights at 60 Hz from tick 0 in an isolated `SimulationState` instance, rejecting malformed schemas or drift (`1e-4` float epsilon) with explicit `MISMATCH` failure reasons before accepting scores or exporting `DR1` receipts.
+- **Static Path Linting (`tools/lint_filenames.py`):** Enforces repository lowercase `snake_case` path conventions across tracked and untracked files in both CI and Pages workflows, falling back via `try/except OSError` when `git` is absent.
 
 ## Architecture & Logic
 
@@ -66,12 +79,12 @@ The system runs locally with zero external network APIs or remote databases, eli
    - **Static-host isolation & fetch errors (`coi_serviceworker.js`, `prepare_github_pages.py`):** Multi-threaded Godot WebAssembly requires `SharedArrayBuffer`, which browsers gate behind `COOP: same-origin` and `COEP: require-corp` headers. For static hosts like GitHub Pages that cannot set custom HTTP headers, `prepare_github_pages.py` verifies `.wasm`, `.pck`, and `index.html` `<head>` presence—using a plain `try/except Exception` block in `main()` to print `[PAGES] FAIL` to `stderr` and exit `1` on missing artifacts—and injects `coi-serviceworker.js`. The service worker intercepts `fetch` requests to attach `COOP`/`COEP`/`CORP` headers; on a network drop, its `.catch()` logs `[COI-SW] Fetch failed` and rethrows the error. On registration, basic `try/catch` blocks wrap `window.sessionStorage` (`dr_coi_reloaded`) so restricted browser privacy modes do not throw uncaught exceptions while preventing infinite page-reload loops.
    - **Browser clipboard & QA bridge (`web_bridge.gd`, `server.mjs`):** When browser permissions block `navigator.clipboard.writeText` or `readText` inside the WebGL canvas, Promise `.catch()` handlers open a fallback DOM `<textarea>` overlay for manual copy/paste. `window.__dead_reckoning_qa` methods wrap `JSON.parse()` in basic `try/catch` blocks returning `{ ok: false, raw }` on malformed JSON, and `tests/playwright/server.mjs` resolves requested URLs against `WEB_DIR` to return HTTP `403` on path-traversal inputs. Also, `tools/lint_filenames.py` uses a basic `try/except OSError` around `git status` so filename linting still runs when `git` is absent.
 
-### Deployment & Execution
+## Deployment & Execution
 
 - **GitHub Pages Static Deployment (`.github/workflows/deploy_pages.yml`):** Triggered on pushes to `main` or `workflow_dispatch`. The workflow lints repository filenames (`python3 tools/lint_filenames.py`), runs the Tier 1 headless test gate, exports the `"Web"` preset (`build/web/index.html`) via headless Godot `4.7.1-stable`, runs `python3 tools/web/prepare_github_pages.py build/web` to bundle `coi-serviceworker.js` and `.nojekyll`, and deploys `build/web` to GitHub Pages.
 - **Headless CLI & CI Test Suites (`.github/workflows/ci.yml`):** Executed on Ubuntu 24.04 with zero display-server dependencies:
-  - **Tier 1 Gate (every push/PR):** `godot --headless --path . --script res://tests/tier1/run_tier1.gd` and `res://tests/playwright/headless_baseline.gd` validate engine settings, VM compiler/runtime fault paths, physics/verifier unit tests, UI wiring, and deterministic baselines across Levels 1, 3, and 4.
-  - **Tier 3 SDET Gate (every push/PR):** `godot --headless --path . --script res://tests/tier3/run_tier3.gd` verifies Level 4 triple-gate determinism and end-to-end script sandboxing.
-  - **Tier 2 Oracle & Fuzzer (`workflow_dispatch`):** `godot --headless --path . --script res://tests/tier2/run_tier2.gd` simulates 100 seeds per level (`>= 98%` required survival rate plus geometry invariant checks) and runs 1,000 seeded grammar/mutation fuzz cases (60 ticks each, 500 ms per-case timeout guard).
-  - **Playwright Web E2E (`workflow_dispatch`):** `npm run test:e2e` inside `tests/playwright/` serves `build/web` over `server.mjs` with `COOP`/`COEP` headers and verifies in headless Chromium that `window.crossOriginIsolated` is active and WebAssembly `run_hash`, tick count, and score match the native headless baseline.
+  - **Tier 1 Gate (every push/PR):** `godot --headless --path . --script res://tests/tier1/run_tier1.gd` and `res://tests/playwright/headless_baseline.gd`.
+  - **Tier 3 SDET Gate (every push/PR):** `godot --headless --path . --script res://tests/tier3/run_tier3.gd`.
+  - **Tier 2 Oracle & Fuzzer (`workflow_dispatch`):** `godot --headless --path . --script res://tests/tier2/run_tier2.gd`.
+  - **Playwright Web E2E (`workflow_dispatch`):** `npm run test:e2e` inside `tests/playwright/`.
 - **Local Execution:** Open `project.godot` in Godot `4.7.1-stable` (`res://scenes/ui/main_ui.tscn`), or export the `"Web"` preset to `build/web/index.html` and run `node tests/playwright/server.mjs` to serve the isolated WebAssembly build at `http://127.0.0.1:4173`.

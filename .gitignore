@@ -13,6 +13,8 @@ readme_prompt.txt
 docs/
 dead_reckoning_spec_*.md
 plan.md
+audit_findings.md
+Best Autopilot so far.txt
 
 # Editor, OS & test temp artifacts
 .vscode/

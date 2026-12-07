@@ -9,6 +9,7 @@ const RunReceipt = preload("res://core/sim/run_receipt.gd")
 const PersonalBests = preload("res://core/sim/personal_bests.gd")
 const DslHighlighterScript = preload("res://scenes/ui/dsl_syntax_highlighter.gd")
 const GameCameraScript = preload("res://scenes/ui/game_camera.gd")
+const WindFieldOverlayScript = preload("res://scenes/ui/wind_field_overlay.gd")
 const LevelBaseScript = preload("res://scenes/levels/level_base.gd")
 
 const CONSOLE_RING_CAPACITY: int = 1024
@@ -17,6 +18,7 @@ const CLEAR_LINE_BG := Color(0.0, 0.0, 0.0, 0.0)
 
 var _sim_controller: Node2D = null
 var _camera: Camera2D = null
+var _wind_field_overlay: Node2D = null
 var _web_bridge = WebBridgeScript.new()
 var _personal_bests = PersonalBests.new()
 var _seed_rng := RandomNumberGenerator.new()
@@ -119,6 +121,32 @@ func get_simulation_controller() -> Node2D:
 
 func get_camera() -> Camera2D:
 	return _camera
+
+
+func get_wind_field_overlay() -> Node2D:
+	return _wind_field_overlay
+
+
+func get_hud_text() -> String:
+	return _hud_label.text if _hud_label != null else ""
+
+
+static func format_gravity_indicator(level_config: Dictionary, tel: Dictionary = {}) -> String:
+	var g_mag: float = float(level_config.get("gravity", absf(float(tel.get("gravity", -LevelDefinitions.GRAVITY_1G)))))
+	var g_units: float = float(level_config.get("gravity_g", g_mag / LevelDefinitions.GRAVITY_1G))
+	var signed_g: float = float(tel.get("gravity", -g_mag))
+	var dir_arrow: String = "↓" if signed_g < -1e-6 else ("↑" if signed_g > 1e-6 else "•")
+	return "GRAV: %s %.1fg (%.2f)" % [dir_arrow, g_units, g_mag]
+
+
+static func format_wind_indicator(wind_x: float, wind_y: float) -> String:
+	var mag: float = Vector2(wind_x, wind_y).length()
+	if mag < 15.0:
+		return "WIND: CALM"
+	var arrows: PackedStringArray = PackedStringArray(["→", "↗", "↑", "↖", "←", "↙", "↓", "↘"])
+	var angle_rad: float = atan2(wind_y, wind_x)
+	var sector: int = posmod(int(round(angle_rad / (PI * 0.25))), 8)
+	return "WIND: %s %.0f N" % [arrows[sector], mag]
 
 
 func is_editor_open() -> bool:
@@ -439,6 +467,10 @@ func _build_ui() -> void:
 	])
 	_sub_vp.add_child(world_bg)
 
+	_wind_field_overlay = WindFieldOverlayScript.new()
+	_wind_field_overlay.name = "WindFieldOverlay"
+	_sub_vp.add_child(_wind_field_overlay)
+
 	_sim_controller = SimControllerScript.new()
 	_sim_controller.name = "SimulationController"
 	_sub_vp.add_child(_sim_controller)
@@ -484,7 +516,7 @@ func _build_ui() -> void:
 
 	_hud_label = Label.new()
 	_hud_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_hud_label.text = "ALT: -- | VX: -- | VY: -- | ANG: --\nFUEL: -- | HULL: -- | WIND_X: -- | TICK: 0 | MODE: AUTOPILOT"
+	_hud_label.text = "ALT: -- | VX: -- | VY: -- | ANG: -- | GRAV: ↓ 1.0g (3.72)\nFUEL: -- | HULL: -- | WIND: CALM | TICK: 0 | AUTOPILOT"
 	hud_panel.add_child(_hud_label)
 
 	# Manual Controls Hint (bottom-left)
@@ -833,6 +865,8 @@ func _start_active_run() -> Dictionary:
 			_push_console("[ERROR] %s" % str(res["error"]))
 		return res
 
+	if _wind_field_overlay != null:
+		_wind_field_overlay.configure_level(_sim_controller.get_level_config())
 	_push_console("[RUN] Started %s (seed=%d, mode=%s)" % [_current_level_id, _current_seed, _current_mode])
 	_snap_camera()
 	return res
@@ -881,6 +915,8 @@ func _preview_current_selection() -> void:
 	_last_verification.clear()
 	_last_pb_result.clear()
 	_sim_controller.preview_level(_current_level_id, _current_seed, _current_mode)
+	if _wind_field_overlay != null:
+		_wind_field_overlay.configure_level(_sim_controller.get_level_config())
 	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
 	_refresh_personal_best_label()
 	_frame_full_level(true)
@@ -943,6 +979,8 @@ func _on_telemetry_updated(tel: Dictionary) -> void:
 	var init_fuel: float = maxf(1e-6, _sim_controller.get_initial_fuel())
 	var cur_fuel: float = float(tel["fuel"])
 	var fuel_pct: float = clampf((cur_fuel / init_fuel) * 100.0, 0.0, 100.0)
+	var grav_tag: String = format_gravity_indicator(cfg, tel)
+	var wind_tag: String = format_wind_indicator(float(tel["wind_x"]), float(tel["wind_y"]))
 	var extra_line: String = ""
 	if bool(cfg.get("starts_on_launch_pad", false)):
 		extra_line = "\nLIFTOFF: %s  |  WIND ZONE: %s" % [
@@ -950,22 +988,26 @@ func _on_telemetry_updated(tel: Dictionary) -> void:
 			str(cfg.get("wind_zone", "")).to_upper(),
 		]
 	_hud_label.text = (
-		"ALT: %6.1f  |  VX: %6.2f  |  VY: %6.2f  |  ANG: %6.1f°\n"
-		+ "FUEL: %5.1f/%.0f (%4.0f%%)  |  HULL: %5.1f%%  |  WIND_X: %6.1f N  |  TICK: %d  |  %s%s"
+		"ALT: %6.1f  |  VX: %6.2f  |  VY: %6.2f  |  ANG: %6.1f°  |  %s\n"
+		+ "FUEL: %5.1f/%.0f (%4.0f%%)  |  HULL: %5.1f%%  |  %s  |  TICK: %d  |  %s%s"
 	) % [
 		float(tel["altitude"]),
 		float(tel["vx"]),
 		float(tel["vy"]),
 		float(tel["angle"]),
+		grav_tag,
 		cur_fuel,
 		init_fuel,
 		fuel_pct,
 		float(tel["hull_damage"]),
-		float(tel["wind_x"]),
+		wind_tag,
 		int(tel["tick"]),
 		mode_tag,
 		extra_line,
 	]
+
+	if _wind_field_overlay != null:
+		_wind_field_overlay.update_time(float(int(tel["tick"])) / 60.0)
 
 	var lander: RigidBody2D = _sim_controller.get_lander()
 	if lander != null and _camera != null and _sim_controller.is_running():

@@ -3,6 +3,7 @@ extends RefCounted
 const MainUiScene = preload("res://scenes/ui/main_ui.tscn")
 const StarterTemplate = preload("res://core/sim/starter_template.gd")
 const LevelDefinitions = preload("res://core/sim/level_definitions.gd")
+const WindModel = preload("res://core/sim/wind_model.gd")
 const SimState = preload("res://core/sim/simulation_state.gd")
 const Scoring = preload("res://core/sim/scoring.gd")
 const ScoreVerifier = preload("res://core/sim/score_verifier.gd")
@@ -10,6 +11,8 @@ const WebBridgeScript = preload("res://core/sim/web_bridge.gd")
 const RunReceipt = preload("res://core/sim/run_receipt.gd")
 const PersonalBests = preload("res://core/sim/personal_bests.gd")
 const GameCameraScript = preload("res://scenes/ui/game_camera.gd")
+const MainUiScript = preload("res://scenes/ui/main_ui.gd")
+const WindFieldOverlayScript = preload("res://scenes/ui/wind_field_overlay.gd")
 const LevelBaseScript = preload("res://scenes/levels/level_base.gd")
 
 var _failures: Array[String] = []
@@ -25,6 +28,8 @@ func run_all(tree_root: Window = null) -> Dictionary:
 	_run_test("level_3_starter_clears_both_gate_and_spire_verified", _test_level_3_starter_clears_both_gate_and_spire_verified)
 	_run_test("camera_full_level_framing_editor_open_and_closed", func(): _test_camera_full_level_framing_editor_open_and_closed(tree_root))
 	_run_test("offscreen_pad_arrow_visibility_and_clamping", _test_offscreen_pad_arrow_visibility_and_clamping)
+	_run_test("gravity_indicator_and_wind_hud_formatting", func(): _test_gravity_indicator_and_wind_hud_formatting(tree_root))
+	_run_test("wind_field_grid_overlay_across_levels", func(): _test_wind_field_grid_overlay_across_levels(tree_root))
 	_run_test("debug_terminal_preserves_early_flight_logs", func(): _test_debug_terminal_preserves_early_flight_logs(tree_root))
 	_run_test("web_bridge_qa_contract_and_negative_paths", _test_web_bridge_qa_contract_and_negative_paths)
 	_run_test("run_receipt_formatting_parsing_and_negative_paths", _test_run_receipt_formatting_parsing_and_negative_paths)
@@ -209,6 +214,171 @@ func _test_offscreen_pad_arrow_visibility_and_clamping() -> void:
 	_assert_true(pos_ul.x >= 20.0 and pos_ul.x <= vp.x - 20.0 and pos_ul.y >= 20.0 and pos_ul.y <= vp.y - 20.0, "Upper-left arrow must clamp inside viewport")
 
 	_assert_true(not on_screen["visible"], "Arrow must be hidden when landing pad is visible on-screen")
+
+
+func _test_gravity_indicator_and_wind_hud_formatting(tree_root: Window) -> void:
+	# Arrange & Act 1: Pure formatting checks across all 4 levels and wind directions
+	var g_l1: String = MainUiScript.format_gravity_indicator(LevelDefinitions.get_level("calibration", 1001))
+	var g_l2: String = MainUiScript.format_gravity_indicator(LevelDefinitions.get_level("crosswind", 2025))
+	var g_l3: String = MainUiScript.format_gravity_indicator(LevelDefinitions.get_level("takeoff_obstacle", 3037))
+	var g_l4: String = MainUiScript.format_gravity_indicator(LevelDefinitions.get_level("triple_gate", 4049))
+
+	var w_calm: String = MainUiScript.format_wind_indicator(0.0, 0.0)
+	var w_right: String = MainUiScript.format_wind_indicator(600.0, 0.0)
+	var w_left: String = MainUiScript.format_wind_indicator(-600.0, 0.0)
+	var w_up_right: String = MainUiScript.format_wind_indicator(500.0, 500.0)
+	var w_down: String = MainUiScript.format_wind_indicator(0.0, -300.0)
+
+	# Assert 1
+	_assert_true(g_l1.contains("↓") and g_l1.contains("1.0g"), "L1 gravity indicator must show downward arrow and 1.0g (got %s)" % g_l1)
+	_assert_true(g_l2.contains("↓") and g_l2.contains("3.0g"), "L2 gravity indicator must show downward arrow and 3.0g (got %s)" % g_l2)
+	_assert_true(g_l3.contains("↓") and g_l3.contains("1.5g"), "L3 gravity indicator must show downward arrow and 1.5g (got %s)" % g_l3)
+	_assert_true(g_l4.contains("↓") and g_l4.contains("1.5g"), "L4 gravity indicator must show downward arrow and 1.5g (got %s)" % g_l4)
+	_assert_eq(w_calm, "WIND: CALM", "Zero wind formats as CALM")
+	_assert_true(w_right.contains("→") and w_right.contains("600 N"), "Rightward wind formats with →")
+	_assert_true(w_left.contains("←") and w_left.contains("600 N"), "Leftward wind formats with ←")
+	_assert_true(w_up_right.contains("↗"), "Up-right wind formats with ↗")
+	_assert_true(w_down.contains("↓") and w_down.contains("300 N"), "Downward wind formats with ↓")
+
+	# Act 2: Mount MainUi and verify live HUD shows level gravity magnitude + direction immediately on load/switch
+	var tmp_pb: String = "user://test_tier1_grav_hud_pb.json"
+	_remove_user_file(tmp_pb)
+	var ui: Control = MainUiScene.instantiate()
+	_assert_true(ui != null, "MainUi must instantiate for gravity HUD check")
+	if ui == null:
+		return
+	if tree_root != null:
+		tree_root.add_child(ui)
+	ui.set_personal_bests_path(tmp_pb)
+
+	_assert_true(ui.get_hud_text().contains("GRAV: ↓ 1.0g"), "Initial Level 1 HUD must show GRAV: ↓ 1.0g")
+	ui.load_receipt_or_seed_text("crosswind:2025")
+	_assert_true(ui.get_hud_text().contains("GRAV: ↓ 3.0g"), "Level 2 HUD must show GRAV: ↓ 3.0g")
+	ui.load_receipt_or_seed_text("triple_gate:4049")
+	_assert_true(ui.get_hud_text().contains("GRAV: ↓ 1.5g"), "Level 4 HUD must show GRAV: ↓ 1.5g")
+
+	if tree_root != null:
+		tree_root.remove_child(ui)
+	ui.free()
+	_remove_user_file(tmp_pb)
+
+
+func _test_wind_field_grid_overlay_across_levels(tree_root: Window) -> void:
+	# Arrange: Mount MainUi and inspect WindFieldOverlay across calm, steady, and localized wind levels
+	var tmp_pb: String = "user://test_tier1_wind_overlay_pb.json"
+	_remove_user_file(tmp_pb)
+	var ui: Control = MainUiScene.instantiate()
+	_assert_true(ui != null, "MainUi must instantiate for wind overlay check")
+	if ui == null:
+		return
+	if tree_root != null:
+		tree_root.add_child(ui)
+	ui.set_personal_bests_path(tmp_pb)
+
+	var overlay: Node2D = ui.get_wind_field_overlay()
+	_assert_true(overlay != null, "MainUi must mount WindFieldOverlay inside viewport")
+	if overlay == null:
+		if tree_root != null:
+			tree_root.remove_child(ui)
+		ui.free()
+		_remove_user_file(tmp_pb)
+		return
+
+	_assert_true(overlay.z_index < 0, "WindFieldOverlay must draw behind terrain, pads, obstacles, and lander")
+
+	# Level 1 (calm): 0 active arrows, >= 20 calm grid cells strictly above ground
+	var l1_cfg: Dictionary = ui.get_simulation_controller().get_level_config()
+	_assert_eq(overlay.get_active_arrow_count(), 0, "Level 1 calm wind must draw 0 active wind arrows")
+	_assert_true(overlay.get_calm_cell_count() >= 20, "Level 1 calm wind must populate grid calm markers")
+	for cell in overlay.get_cells():
+		var ground_y: float = SimState.sample_terrain_height_at(float(cell["aero_x"]), l1_cfg)
+		_assert_true(float(cell["aero_y"]) > ground_y, "Wind grid cells must never appear below terrain")
+
+	# Level 2 (steady crosswind): Active arrows spanning full horizontal & vertical corridor (not only landing pad)
+	ui.load_receipt_or_seed_text("crosswind:2025")
+	var l2_cells: Array[Dictionary] = overlay.get_cells()
+	_assert_true(overlay.get_active_arrow_count() >= 20, "Level 2 steady crosswind must populate >= 20 active arrows")
+	_assert_eq(overlay.get_calm_cell_count(), 0, "Level 2 steady crosswind must have 0 calm cells")
+	var min_x: float = 1e9
+	var max_x: float = -1e9
+	var min_y: float = 1e9
+	var max_y: float = -1e9
+	for cell in l2_cells:
+		min_x = minf(min_x, float(cell["aero_x"]))
+		max_x = maxf(max_x, float(cell["aero_x"]))
+		min_y = minf(min_y, float(cell["aero_y"]))
+		max_y = maxf(max_y, float(cell["aero_y"]))
+		_assert_true(float(cell["length"]) > 14.0 and float(cell["alpha"]) >= 0.22, "Active wind arrows must scale length and opacity")
+	_assert_true((max_x - min_x) >= 900.0, "Wind field grid must span across flight corridor horizontally (span=%.1f)" % (max_x - min_x))
+	_assert_true((max_y - min_y) >= 200.0, "Wind field grid must span multiple vertical altitude rows (span=%.1f)" % (max_y - min_y))
+
+	# Level 4 (localized wind): Both active arrows inside wind zone AND calm cells outside, plus deterministic time update
+	ui.load_receipt_or_seed_text("triple_gate:4049")
+	var l4_t0_cells: Array[Dictionary] = overlay.get_cells()
+	_assert_true(overlay.get_active_arrow_count() >= 6, "Level 4 localized wind zone must render active directional arrows")
+	_assert_true(overlay.get_calm_cell_count() >= 20, "Level 4 outside localized wind zone must render calm cells")
+
+	overlay.update_time(2.5, true)
+	var l4_t25_cells: Array[Dictionary] = overlay.get_cells()
+	var changed_vector: bool = false
+	for i in range(mini(l4_t0_cells.size(), l4_t25_cells.size())):
+		if not bool(l4_t0_cells[i]["is_calm"]):
+			var v0: Vector2 = l4_t0_cells[i]["wind_aero"]
+			var v1: Vector2 = l4_t25_cells[i]["wind_aero"]
+			if v0.distance_to(v1) > 1.0:
+				changed_vector = true
+				break
+	_assert_true(changed_vector, "Localized wind grid arrows must reflect time-varying gusts deterministically")
+
+	# Repeatability check: re-sampling at t=0 yields identical grid output
+	overlay.update_time(0.0, true)
+	var l4_t0_repeat: Array[Dictionary] = overlay.get_cells()
+	_assert_eq(l4_t0_cells.size(), l4_t0_repeat.size(), "Wind grid cell count must be deterministic")
+	if not l4_t0_cells.is_empty():
+		_assert_eq(l4_t0_cells[0]["wind_aero"], l4_t0_repeat[0]["wind_aero"], "Wind grid vectors must be deterministic")
+
+	# Verify vertical/diagonal directional state, shear across vertical rows, and calm state on harder levels
+	var diag_or_vert_seed: int = -1
+	var calm_l4_seed: int = -1
+	for s in range(1, 61):
+		var clvl: Dictionary = LevelDefinitions.get_level("triple_gate", s)
+		var cwm = WindModel.new()
+		cwm.configure(clvl["wind_mode"], s, "triple_gate", clvl)
+		var cst: String = cwm.get_direction_state()
+		if diag_or_vert_seed < 0 and cst in [WindModel.DIR_UP, WindModel.DIR_DOWN, WindModel.DIR_UP_LEFT, WindModel.DIR_UP_RIGHT, WindModel.DIR_DOWN_LEFT, WindModel.DIR_DOWN_RIGHT]:
+			diag_or_vert_seed = s
+		if calm_l4_seed < 0 and cst == WindModel.DIR_CALM:
+			calm_l4_seed = s
+		if diag_or_vert_seed > 0 and calm_l4_seed > 0:
+			break
+	_assert_true(diag_or_vert_seed > 0 and calm_l4_seed > 0, "Must locate vertical/diagonal and calm Level 4 seeds")
+
+	if diag_or_vert_seed > 0:
+		ui.load_receipt_or_seed_text("triple_gate:%d" % diag_or_vert_seed)
+		var found_vertical_angle: bool = false
+		var found_shear_diff: bool = false
+		var by_x: Dictionary = {}
+		for cell in overlay.get_cells():
+			if not bool(cell["is_calm"]):
+				if absf(sin(float(cell["angle"]))) > 0.35:
+					found_vertical_angle = true
+				var xk: int = int(round(float(cell["aero_x"])))
+				if not by_x.has(xk):
+					by_x[xk] = cell["wind_aero"]
+				elif Vector2(by_x[xk]).distance_to(Vector2(cell["wind_aero"])) > 10.0:
+					found_shear_diff = true
+		_assert_true(found_vertical_angle, "Vertical/diagonal wind state must render clearly angled/vertical arrows in grid")
+		_assert_true(found_shear_diff, "Altitude shear must vary arrow vectors across vertical grid rows")
+
+	if calm_l4_seed > 0:
+		ui.load_receipt_or_seed_text("triple_gate:%d" % calm_l4_seed)
+		_assert_eq(overlay.get_active_arrow_count(), 0, "Calm Level 4 seed must render 0 active wind arrows")
+		_assert_true(overlay.get_calm_cell_count() >= 20, "Calm Level 4 seed must render calm grid cells")
+
+	if tree_root != null:
+		tree_root.remove_child(ui)
+	ui.free()
+	_remove_user_file(tmp_pb)
 
 
 func _test_debug_terminal_preserves_early_flight_logs(tree_root: Window) -> void:

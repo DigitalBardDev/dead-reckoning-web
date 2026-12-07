@@ -387,9 +387,17 @@ func _test_level_1_to_4_rules_and_safety_invariants() -> void:
 				w3.configure(lvl["wind_mode"], s, level_id, lvl)
 				var active_x: float = float(lvl["launch_pad_x"]) if wz == "takeoff" else float(lvl["pad_x"])
 				var calm_x: float = float(lvl["pad_x"]) if wz == "takeoff" else float(lvl["launch_pad_x"])
-				var strong_sample: Vector2 = w3.sample_wind(50.0, 0.0, active_x)
-				var calm_sample: Vector2 = w3.sample_wind(50.0, 0.0, calm_x)
-				_assert_true(absf(strong_sample.x) >= 650.0, "L3 localized wind must be strong at active pad zone")
+				var strong_sample: Vector2 = w3.sample_wind(160.0, 0.0, active_x)
+				var calm_sample: Vector2 = w3.sample_wind(160.0, 0.0, calm_x)
+				var st3: String = w3.get_direction_state()
+				_assert_true(st3 in WindModel.DIRECTION_STATES, "L3 wind direction state must be valid")
+				if st3 == WindModel.DIR_CALM:
+					_assert_eq(strong_sample, Vector2.ZERO, "L3 calm wind state must produce zero vector")
+				else:
+					_assert_true(strong_sample.length() >= 550.0, "L3 active localized wind must be strong at active pad zone (state=%s, mag=%.1f)" % [st3, strong_sample.length()])
+					var low3: Vector2 = w3.sample_wind(20.0, 0.0, active_x)
+					var high3: Vector2 = w3.sample_wind(340.0, 0.0, active_x)
+					_assert_true(low3.distance_to(high3) > 10.0, "L3 active localized wind must exhibit altitude shear")
 				_assert_eq(calm_sample, Vector2.ZERO, "L3 localized wind must be calm at the opposite pad")
 			elif level_id == "triple_gate":
 				_assert_true(bool(lvl["starts_on_launch_pad"]), "L4 must start on launch pad")
@@ -413,14 +421,32 @@ func _test_level_1_to_4_rules_and_safety_invariants() -> void:
 				w4.configure(lvl["wind_mode"], s, level_id, lvl)
 				var active_x4: float = float(lvl["launch_pad_x"]) if wz4 == "takeoff" else float(lvl["pad_x"])
 				var calm_x4: float = float(lvl["pad_x"]) if wz4 == "takeoff" else float(lvl["launch_pad_x"])
-				var strong4: Vector2 = w4.sample_wind(50.0, 0.0, active_x4)
-				var calm4: Vector2 = w4.sample_wind(50.0, 0.0, calm_x4)
-				_assert_true(absf(strong4.x) >= 650.0, "L4 localized wind must be strong at active pad zone")
+				var strong4: Vector2 = w4.sample_wind(160.0, 0.0, active_x4)
+				var calm4: Vector2 = w4.sample_wind(160.0, 0.0, calm_x4)
+				var st4: String = w4.get_direction_state()
+				_assert_true(st4 in WindModel.DIRECTION_STATES, "L4 wind direction state must be valid")
+				if st4 == WindModel.DIR_CALM:
+					_assert_eq(strong4, Vector2.ZERO, "L4 calm wind state must produce zero vector")
+				else:
+					_assert_true(strong4.length() >= 550.0, "L4 active localized wind must be strong at active pad zone (state=%s, mag=%.1f)" % [st4, strong4.length()])
+					var low4: Vector2 = w4.sample_wind(20.0, 0.0, active_x4)
+					var high4: Vector2 = w4.sample_wind(340.0, 0.0, active_x4)
+					_assert_true(low4.distance_to(high4) > 10.0, "L4 active localized wind must exhibit altitude shear")
 				_assert_eq(calm4, Vector2.ZERO, "L4 localized wind must be calm at opposite pad")
 				_assert_true(
 					float(lvl["initial_fuel"]) >= LevelDefinitions.MIN_INITIAL_FUEL and float(lvl["initial_fuel"]) <= LevelDefinitions.MAX_INITIAL_FUEL,
 					"L4 dynamic initial_fuel must stay within configured bounds"
 				)
+
+	# Verify all 9 directional wind states occur across seeds 1..60 on both Levels 3 and 4
+	for hard_id in ["takeoff_obstacle", "triple_gate"]:
+		var seen_dirs: Dictionary = {}
+		for s in range(1, 61):
+			var hlvl: Dictionary = LevelDefinitions.get_level(hard_id, s)
+			var hw = WindModel.new()
+			hw.configure(hlvl["wind_mode"], s, hard_id, hlvl)
+			seen_dirs[hw.get_direction_state()] = true
+		_assert_eq(seen_dirs.size(), 9, "%s must generate all 9 directional wind states across seeds 1..60" % hard_id)
 
 	_assert_true(seen_takeoff_wind and seen_landing_wind, "L3 seeds must generate both takeoff and landing localized wind zones")
 	_assert_true(seen_gate and seen_spire, "L3 seeds must generate both gate and spire obstacle types")

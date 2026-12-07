@@ -147,8 +147,8 @@ static func compute_initial_fuel(level: Dictionary) -> float:
 			var steady_x: float = absf(float(prof["steady_wind_x"]))
 			wind_fuel = est_flight_sec * (steady_x / REF_MAX_THRUST_LAT) * REF_BURN_LAT
 		elif wind_mode == WindModel.MODE_LOCALIZED:
-			var local_x: float = absf(float(prof["local_base_x"])) + float(prof["local_gust_amp_x"]) * 0.5
-			var local_y: float = absf(float(prof["local_base_y"]))
+			var local_x: float = absf(float(prof["local_base_x"])) + float(prof["local_gust_amp_x"]) * 0.5 + absf(float(prof.get("local_shear_x", 0.0))) * 0.5
+			var local_y: float = absf(float(prof["local_base_y"])) + float(prof["local_gust_amp_y"]) * 0.5 + absf(float(prof.get("local_shear_y", 0.0))) * 0.5
 			var zone_r: float = float(level.get("wind_zone_radius", 200.0))
 			var coverage: float = clampf((zone_r * 2.0) / maxf(200.0, dx), 0.35, 1.0)
 			wind_fuel = (

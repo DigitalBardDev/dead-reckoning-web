@@ -5,10 +5,13 @@ const WindModel = preload("res://core/sim/wind_model.gd")
 const LevelDefinitions = preload("res://core/sim/level_definitions.gd")
 const Scoring = preload("res://core/sim/scoring.gd")
 const DslVm = preload("res://core/vm/vm.gd")
+const CapabilityCatalog = preload("res://core/progression/capability_catalog.gd")
+const HazardSim = preload("res://core/sim/hazard_simulation.gd")
 
 const MASS: float = 1000.0
 const INERTIA: float = 1000.0
 const MAX_THRUST_UP: float = 18000.0
+const MAX_THRUST_DOWN: float = 9000.0
 const MAX_THRUST_LAT: float = 4500.0
 const MAX_ANG_ACCEL: float = 90.0
 const INITIAL_FUEL: float = 100.0
@@ -22,16 +25,16 @@ const LIDAR_MAX_RANGE: float = 1000.0
 const CLEARANCE_ANGLE_DEG: float = 35.0
 
 
-static func godot_to_aero_pos(godot_pos: Vector2) -> Vector2:
-	return Vector2(godot_pos.x, -godot_pos.y)
+static func godot_to_aero_pos(p_godot_pos: Vector2) -> Vector2:
+	return Vector2(p_godot_pos.x, -p_godot_pos.y)
 
 
 static func aero_to_godot_pos(aero_pos: Vector2) -> Vector2:
 	return Vector2(aero_pos.x, -aero_pos.y)
 
 
-static func godot_to_aero_vel(godot_vel: Vector2) -> Vector2:
-	return Vector2(godot_vel.x, -godot_vel.y)
+static func godot_to_aero_vel(p_godot_vel: Vector2) -> Vector2:
+	return Vector2(p_godot_vel.x, -p_godot_vel.y)
 
 
 static func aero_to_godot_force(aero_force: Vector2) -> Vector2:
@@ -48,21 +51,29 @@ static func godot_rot_to_aero_angle_deg(rot_rad: float) -> float:
 
 static func compute_godot_forces_and_torque(
 	effective_cmd: Dictionary,
-	godot_rot: float,
+	p_godot_rot: float,
 	gravity_mag: float,
-	wind_aero: Vector2
+	wind_aero: Vector2,
+	gravity_aero_override: Vector2 = Vector2.INF
 ) -> Dictionary:
-	var local_up: Vector2 = Vector2(0.0, -1.0).rotated(godot_rot)
-	var local_right: Vector2 = Vector2(1.0, 0.0).rotated(godot_rot)
+	var local_up: Vector2 = Vector2(0.0, -1.0).rotated(p_godot_rot)
+	var local_right: Vector2 = Vector2(1.0, 0.0).rotated(p_godot_rot)
 
 	var thrust_up_force: Vector2 = local_up * (float(effective_cmd["up"]) * MAX_THRUST_UP)
 	var thrust_lat_force: Vector2 = local_right * (
 		(float(effective_cmd["right"]) - float(effective_cmd["left"])) * MAX_THRUST_LAT
 	)
-	var gravity_force: Vector2 = Vector2(0.0, MASS * gravity_mag)
+	var gravity_force: Vector2 = (
+		Vector2(0.0, MASS * gravity_mag)
+		if is_inf(gravity_aero_override.x)
+		else aero_to_godot_force(gravity_aero_override * MASS)
+	)
 	var wind_force: Vector2 = aero_to_godot_force(wind_aero)
 
 	var total_force: Vector2 = thrust_up_force + thrust_lat_force + gravity_force + wind_force
+	var down_throttle: float = float(effective_cmd.get("down", 0.0))
+	if down_throttle > 0.0:
+		total_force -= local_up * (down_throttle * MAX_THRUST_DOWN)
 	var torque: float = (
 		(float(effective_cmd["cw"]) - float(effective_cmd["ccw"]))
 		* INERTIA
@@ -75,34 +86,44 @@ static func compute_godot_forces_and_torque(
 
 
 static func build_telemetry(
-	godot_pos: Vector2,
-	godot_vel: Vector2,
-	godot_rot: float,
-	godot_ang_vel: float,
-	fuel: float,
-	hull_damage: float,
+	p_godot_pos: Vector2,
+	p_godot_vel: Vector2,
+	p_godot_rot: float,
+	p_godot_ang_vel: float,
+	p_fuel: float,
+	p_hull_damage: float,
 	wind_aero: Vector2,
 	altitude: float,
 	clearance_left: float,
 	clearance_right: float,
-	level: Dictionary,
-	tick: int,
-	lidar: Dictionary = {}
+	p_level: Dictionary,
+	p_tick: int,
+	lidar: Dictionary = {},
+	extra_obstacles: Array = [],
+	projectiles: Array[Dictionary] = [],
+	door_triggers: Dictionary = {}
 ) -> Dictionary:
-	var aero_pos: Vector2 = godot_to_aero_pos(godot_pos)
-	var aero_vel: Vector2 = godot_to_aero_vel(godot_vel)
-	var angle_deg: float = godot_rot_to_aero_angle_deg(godot_rot)
-	var angular_vel_deg: float = rad_to_deg(godot_ang_vel)
+	var aero_pos: Vector2 = godot_to_aero_pos(p_godot_pos)
+	var aero_vel: Vector2 = godot_to_aero_vel(p_godot_vel)
+	var angle_deg: float = godot_rot_to_aero_angle_deg(p_godot_rot)
+	var angular_vel_deg: float = rad_to_deg(p_godot_ang_vel)
 
-	var pad_x: float = float(level["pad_x"])
-	var pad_y: float = float(level["pad_y"])
+	var pad_x: float = float(p_level["pad_x"])
+	var pad_y: float = float(p_level["pad_y"])
 	var dx_to_pad: float = pad_x - aero_pos.x
 	var dy_to_pad: float = pad_y - aero_pos.y
 
-	var lidar_vals: Dictionary = lidar if not lidar.is_empty() else sample_axis_lidar_aero(aero_pos, dx_to_pad, level)
-	var obs_vals: Dictionary = sample_obstacle_sensor_aero(aero_pos, dx_to_pad, level)
-	var vgate_vals: Dictionary = sample_vgate_sensor_aero(aero_pos, level)
+	var lidar_vals: Dictionary = lidar if not lidar.is_empty() else sample_axis_lidar_aero(aero_pos, dx_to_pad, p_level, -1.0, extra_obstacles, dy_to_pad)
+	var obs_vals: Dictionary = sample_obstacle_sensor_aero(aero_pos, dx_to_pad, p_level)
+	var vgate_vals: Dictionary = sample_vgate_sensor_aero(aero_pos, p_level)
+	var grav_comp: Dictionary = HazardSim.sample_gravity_components(aero_pos, p_level)
+	var grav_x_val: float = float(grav_comp["gx"])
+	var grav_y_val: float = float(grav_comp["gy"])
+	var door_vals: Dictionary = HazardSim.sample_door_sensor(aero_pos, dx_to_pad, p_level, p_tick, LIDAR_MAX_RANGE, door_triggers)
+	var pad_vals: Dictionary = HazardSim.sample_pad_vector_sensor(p_level)
+	var threat_vals: Dictionary = HazardSim.sample_threat_radar(aero_pos, aero_vel, projectiles, LIDAR_MAX_RANGE)
 	var lidar_down_val: float = clampf(float(lidar_vals.get("lidar_down", lidar_vals["lidar_y"])), 0.0, LIDAR_MAX_RANGE)
+	var lidar_y_val: float = clampf(float(lidar_vals.get("lidar_y", lidar_down_val)), 0.0, LIDAR_MAX_RANGE)
 
 	return {
 		"pos_x": aero_pos.x,
@@ -111,21 +132,21 @@ static func build_telemetry(
 		"vy": aero_vel.y,
 		"angle": angle_deg,
 		"angular_vel": angular_vel_deg,
-		"fuel": fuel,
-		"hull_damage": hull_damage,
+		"fuel": p_fuel,
+		"hull_damage": p_hull_damage,
 		"pad_x": pad_x,
 		"pad_y": pad_y,
-		"pad_width": float(level["pad_width"]),
+		"pad_width": float(p_level["pad_width"]),
 		"dx_to_pad": dx_to_pad,
 		"dy_to_pad": dy_to_pad,
-		"gravity": -float(level["gravity"]),
+		"gravity": grav_y_val,
 		"wind_x": wind_aero.x,
 		"wind_y": wind_aero.y,
 		"altitude": clampf(altitude, 0.0, RAYCAST_MAX_RANGE),
 		"clearance_left": clampf(clearance_left, 0.0, RAYCAST_MAX_RANGE),
 		"clearance_right": clampf(clearance_right, 0.0, RAYCAST_MAX_RANGE),
 		"lidar_x": clampf(float(lidar_vals["lidar_x"]), 0.0, LIDAR_MAX_RANGE),
-		"lidar_y": lidar_down_val,
+		"lidar_y": lidar_y_val,
 		"lidar_down": lidar_down_val,
 		"lidar_left": clampf(float(lidar_vals["lidar_left"]), 0.0, LIDAR_MAX_RANGE),
 		"lidar_right": clampf(float(lidar_vals["lidar_right"]), 0.0, LIDAR_MAX_RANGE),
@@ -139,18 +160,37 @@ static func build_telemetry(
 		"vgate_width": clampf(float(vgate_vals["vgate_width"]), 0.0, LIDAR_MAX_RANGE),
 		"mass": MASS,
 		"max_thrust_up": MAX_THRUST_UP,
+		"max_thrust_down": MAX_THRUST_DOWN,
 		"max_thrust_lat": MAX_THRUST_LAT,
 		"max_ang_accel": MAX_ANG_ACCEL,
-		"safe_vx": float(level["safe_vx"]),
-		"safe_vy": float(level["safe_vy"]),
-		"safe_angle": float(level["safe_angle"]),
+		"safe_vx": float(p_level["safe_vx"]),
+		"safe_vy": float(p_level["safe_vy"]),
+		"safe_angle": float(p_level["safe_angle"]),
 		"dt": FIXED_DT,
-		"tick": float(tick),
+		"tick": float(p_tick),
+		"grav_x": grav_x_val,
+		"grav_y": grav_y_val,
+		"door_open": float(door_vals["door_open"]),
+		"door_ticks_to_toggle": float(door_vals["door_ticks_to_toggle"]),
+		"door_dist": float(door_vals["door_dist"]),
+		"door_phase": float(door_vals["door_phase"]),
+		"door_period": float(door_vals.get("door_period", 0.0)),
+		"door_switch_dx": float(door_vals.get("door_switch_dx", 0.0)),
+		"door_switch_dy": float(door_vals.get("door_switch_dy", 0.0)),
+		"pad_nx": float(pad_vals["pad_nx"]),
+		"pad_ny": float(pad_vals["pad_ny"]),
+		"pad_angle": float(pad_vals["pad_angle"]),
+		"threat_dist": float(threat_vals["threat_dist"]),
+		"threat_dx": float(threat_vals["threat_dx"]),
+		"threat_dy": float(threat_vals["threat_dy"]),
+		"threat_vx": float(threat_vals["threat_vx"]),
+		"threat_vy": float(threat_vals["threat_vy"]),
+		"threat_tti": float(threat_vals["threat_tti"]),
 	}
 
 
 static func compute_run_hash(summary: Dictionary) -> String:
-	var payload: String = "|".join([
+	var parts: Array[String] = [
 		str(summary.get("level_id", "")),
 		str(summary.get("seed", 0)),
 		str(summary.get("status", "")),
@@ -166,28 +206,33 @@ static func compute_run_hash(summary: Dictionary) -> String:
 		"%.6f" % float(summary.get("initial_fuel", INITIAL_FUEL)),
 		"%.6f" % float(summary.get("hull_damage", 0.0)),
 		str(summary.get("command_count", 0)),
-	])
+	]
+	var cap_mask: int = int(summary.get("capability_mask", CapabilityCatalog.ALL_MASK))
+	if cap_mask != CapabilityCatalog.ALL_MASK:
+		parts.append("cap:%d" % cap_mask)
+	var payload: String = "|".join(parts)
 	var ctx := HashingContext.new()
 	ctx.start(HashingContext.HASH_SHA256)
 	ctx.update(payload.to_utf8_buffer())
 	return ctx.finish().hex_encode()
 
 
-static func sample_terrain_height_at(x: float, level: Dictionary) -> float:
-	var pad_x: float = float(level["pad_x"])
-	var pad_y: float = float(level["pad_y"])
-	var half_pad: float = float(level["pad_width"]) * 0.5
-	if x >= pad_x - half_pad and x <= pad_x + half_pad:
-		return pad_y
+static func sample_terrain_height_at(x: float, p_level: Dictionary) -> float:
+	var pad_x: float = float(p_level["pad_x"])
+	var pad_y: float = float(p_level["pad_y"])
+	var half_pad: float = float(p_level["pad_width"]) * 0.5
+	if is_equal_approx(HazardSim.get_pad_angle_deg(p_level), 0.0):
+		if x >= pad_x - half_pad and x <= pad_x + half_pad:
+			return pad_y
 
-	if bool(level.get("starts_on_launch_pad", false)):
-		var lp_x: float = float(level["launch_pad_x"])
-		var lp_y: float = float(level["launch_pad_y"])
-		var lp_half: float = float(level["launch_pad_width"]) * 0.5
+	if bool(p_level.get("starts_on_launch_pad", false)):
+		var lp_x: float = float(p_level["launch_pad_x"])
+		var lp_y: float = float(p_level["launch_pad_y"])
+		var lp_half: float = float(p_level["launch_pad_width"]) * 0.5
 		if x >= lp_x - lp_half and x <= lp_x + lp_half:
 			return lp_y
 
-	var segments: Array = level.get("terrain_segments", [])
+	var segments: Array = p_level.get("terrain_segments", [])
 	for seg in segments:
 		var poly: PackedVector2Array = seg
 		if poly.size() < 2:
@@ -206,8 +251,12 @@ static func sample_terrain_height_at(x: float, level: Dictionary) -> float:
 	return pad_y
 
 
-static func check_obstacle_overlap(aero_pos: Vector2, level: Dictionary) -> Dictionary:
-	var obstacles: Array = level.get("obstacles", [])
+static func check_obstacle_overlap(
+	aero_pos: Vector2,
+	p_level: Dictionary,
+	extra_obstacles: Array = []
+) -> Dictionary:
+	var obstacles: Array = p_level.get("obstacles", [])
 	var l_min_x: float = aero_pos.x - LANDER_HALF_WIDTH
 	var l_max_x: float = aero_pos.x + LANDER_HALF_WIDTH
 	var l_min_y: float = aero_pos.y - LANDER_HALF_HEIGHT
@@ -229,14 +278,32 @@ static func check_obstacle_overlap(aero_pos: Vector2, level: Dictionary) -> Dict
 				"pen_x": minf(l_max_x - o_min_x, o_max_x - l_min_x),
 				"pen_y": minf(l_max_y - o_min_y, o_max_y - l_min_y),
 			}
+	for obs in extra_obstacles:
+		var ox: float = float(obs["center_x"])
+		var oy: float = float(obs["center_y"])
+		var hw: float = float(obs["width"]) * 0.5
+		var hh: float = float(obs["height"]) * 0.5
+		var o_min_x: float = ox - hw
+		var o_max_x: float = ox + hw
+		var o_min_y: float = oy - hh
+		var o_max_y: float = oy + hh
+		if l_max_x > o_min_x and l_min_x < o_max_x and l_max_y > o_min_y and l_min_y < o_max_y:
+			return {
+				"hit": true,
+				"obstacle": obs,
+				"pen_x": minf(l_max_x - o_min_x, o_max_x - l_min_x),
+				"pen_y": minf(l_max_y - o_min_y, o_max_y - l_min_y),
+			}
 	return {"hit": false}
 
 
 static func sample_axis_lidar_aero(
 	aero_pos: Vector2,
 	dx_to_pad: float,
-	level: Dictionary,
-	precomputed_center_down: float = -1.0
+	p_level: Dictionary,
+	precomputed_center_down: float = -1.0,
+	extra_obstacles: Array = [],
+	dy_to_pad: float = -1.0
 ) -> Dictionary:
 	var hw: float = LANDER_HALF_WIDTH
 	var hh: float = LANDER_HALF_HEIGHT
@@ -249,61 +316,69 @@ static func sample_axis_lidar_aero(
 	var dir_up := Vector2(0.0, 1.0)
 
 	var d_right: float = minf(
-		raycast_terrain_aero(Vector2(aero_pos.x + hw, aero_pos.y), dir_right, level, LIDAR_MAX_RANGE),
+		raycast_terrain_aero(Vector2(aero_pos.x + hw, aero_pos.y), dir_right, p_level, LIDAR_MAX_RANGE, extra_obstacles),
 		minf(
-			raycast_terrain_aero(Vector2(aero_pos.x + hw, aero_pos.y + y_span), dir_right, level, LIDAR_MAX_RANGE),
-			raycast_terrain_aero(Vector2(aero_pos.x + hw, aero_pos.y - y_span), dir_right, level, LIDAR_MAX_RANGE)
+			raycast_terrain_aero(Vector2(aero_pos.x + hw, aero_pos.y + y_span), dir_right, p_level, LIDAR_MAX_RANGE, extra_obstacles),
+			raycast_terrain_aero(Vector2(aero_pos.x + hw, aero_pos.y - y_span), dir_right, p_level, LIDAR_MAX_RANGE, extra_obstacles)
 		)
 	)
 	var d_left: float = minf(
-		raycast_terrain_aero(Vector2(aero_pos.x - hw, aero_pos.y), dir_left, level, LIDAR_MAX_RANGE),
+		raycast_terrain_aero(Vector2(aero_pos.x - hw, aero_pos.y), dir_left, p_level, LIDAR_MAX_RANGE, extra_obstacles),
 		minf(
-			raycast_terrain_aero(Vector2(aero_pos.x - hw, aero_pos.y + y_span), dir_left, level, LIDAR_MAX_RANGE),
-			raycast_terrain_aero(Vector2(aero_pos.x - hw, aero_pos.y - y_span), dir_left, level, LIDAR_MAX_RANGE)
+			raycast_terrain_aero(Vector2(aero_pos.x - hw, aero_pos.y + y_span), dir_left, p_level, LIDAR_MAX_RANGE, extra_obstacles),
+			raycast_terrain_aero(Vector2(aero_pos.x - hw, aero_pos.y - y_span), dir_left, p_level, LIDAR_MAX_RANGE, extra_obstacles)
 		)
 	)
 	var center_down: float = (
 		minf(precomputed_center_down, LIDAR_MAX_RANGE)
 		if precomputed_center_down >= 0.0
-		else raycast_terrain_aero(Vector2(aero_pos.x, aero_pos.y - hh), dir_down, level, LIDAR_MAX_RANGE)
+		else raycast_terrain_aero(Vector2(aero_pos.x, aero_pos.y - hh), dir_down, p_level, LIDAR_MAX_RANGE, extra_obstacles)
 	)
 	var d_down: float = minf(
 		center_down,
 		minf(
-			raycast_terrain_aero(Vector2(aero_pos.x - x_span, aero_pos.y - hh), dir_down, level, LIDAR_MAX_RANGE),
-			raycast_terrain_aero(Vector2(aero_pos.x + x_span, aero_pos.y - hh), dir_down, level, LIDAR_MAX_RANGE)
+			raycast_terrain_aero(Vector2(aero_pos.x - x_span, aero_pos.y - hh), dir_down, p_level, LIDAR_MAX_RANGE, extra_obstacles),
+			raycast_terrain_aero(Vector2(aero_pos.x + x_span, aero_pos.y - hh), dir_down, p_level, LIDAR_MAX_RANGE, extra_obstacles)
 		)
 	)
 	var d_up: float = minf(
-		raycast_terrain_aero(Vector2(aero_pos.x, aero_pos.y + hh), dir_up, level, LIDAR_MAX_RANGE),
+		raycast_terrain_aero(Vector2(aero_pos.x, aero_pos.y + hh), dir_up, p_level, LIDAR_MAX_RANGE, extra_obstacles),
 		minf(
-			raycast_terrain_aero(Vector2(aero_pos.x - x_span, aero_pos.y + hh), dir_up, level, LIDAR_MAX_RANGE),
-			raycast_terrain_aero(Vector2(aero_pos.x + x_span, aero_pos.y + hh), dir_up, level, LIDAR_MAX_RANGE)
+			raycast_terrain_aero(Vector2(aero_pos.x - x_span, aero_pos.y + hh), dir_up, p_level, LIDAR_MAX_RANGE, extra_obstacles),
+			raycast_terrain_aero(Vector2(aero_pos.x + x_span, aero_pos.y + hh), dir_up, p_level, LIDAR_MAX_RANGE, extra_obstacles)
 		)
 	)
 
-	var corridor: Dictionary = level.get("corridor", {})
+	var corridor: Dictionary = p_level.get("corridor", {})
 	if corridor.has("max_y"):
 		var ceil_dist: float = maxf(0.0, float(corridor["max_y"]) - (aero_pos.y + hh))
 		d_up = minf(d_up, ceil_dist)
+	if corridor.has("min_x"):
+		var left_bound_dist: float = maxf(0.0, (aero_pos.x - hw) - float(corridor["min_x"]))
+		d_left = minf(d_left, left_bound_dist)
+	if corridor.has("max_x"):
+		var right_bound_dist: float = maxf(0.0, float(corridor["max_x"]) - (aero_pos.x + hw))
+		d_right = minf(d_right, right_bound_dist)
 
 	var lidar_x_val: float = d_right if dx_to_pad >= 0.0 else d_left
 	var d_down_clamped: float = clampf(d_down, 0.0, LIDAR_MAX_RANGE)
+	var d_up_clamped: float = clampf(d_up, 0.0, LIDAR_MAX_RANGE)
+	var lidar_y_val: float = d_up_clamped if dy_to_pad > 0.0 else d_down_clamped
 	return {
 		"lidar_x": clampf(lidar_x_val, 0.0, LIDAR_MAX_RANGE),
-		"lidar_y": d_down_clamped,
+		"lidar_y": lidar_y_val,
 		"lidar_down": d_down_clamped,
 		"lidar_left": clampf(d_left, 0.0, LIDAR_MAX_RANGE),
 		"lidar_right": clampf(d_right, 0.0, LIDAR_MAX_RANGE),
-		"lidar_up": clampf(d_up, 0.0, LIDAR_MAX_RANGE),
+		"lidar_up": d_up_clamped,
 	}
 
 
-static func sample_obstacle_sensor_aero(aero_pos: Vector2, dx_to_pad: float, level: Dictionary) -> Dictionary:
-	var pad_x: float = float(level.get("pad_x", 0.0))
-	var pad_y: float = float(level.get("pad_y", 0.0))
-	var pad_half: float = float(level.get("pad_width", 120.0)) * 0.5
-	var obstacles: Array = level.get("obstacles", [])
+static func sample_obstacle_sensor_aero(aero_pos: Vector2, dx_to_pad: float, p_level: Dictionary) -> Dictionary:
+	var pad_x: float = float(p_level.get("pad_x", 0.0))
+	var pad_y: float = float(p_level.get("pad_y", 0.0))
+	var pad_half: float = float(p_level.get("pad_width", 120.0)) * 0.5
+	var obstacles: Array = p_level.get("obstacles", [])
 	if obstacles.is_empty():
 		return {
 			"obstacle_dist": LIDAR_MAX_RANGE,
@@ -369,8 +444,8 @@ static func sample_obstacle_sensor_aero(aero_pos: Vector2, dx_to_pad: float, lev
 			blocked.append(Vector2(cy - ohh, cy + ohh))
 	blocked.sort_custom(func(a: Vector2, b: Vector2) -> bool: return a.x < b.x)
 
-	var ground_y: float = sample_terrain_height_at(nearest_col_x, level)
-	var corridor: Dictionary = level.get("corridor", {})
+	var ground_y: float = sample_terrain_height_at(nearest_col_x, p_level)
+	var corridor: Dictionary = p_level.get("corridor", {})
 	var ceiling_y: float = float(corridor.get("max_y", 700.0))
 
 	var best_lo: float = ground_y
@@ -411,8 +486,8 @@ static func sample_obstacle_sensor_aero(aero_pos: Vector2, dx_to_pad: float, lev
 	}
 
 
-static func sample_vgate_sensor_aero(aero_pos: Vector2, level: Dictionary) -> Dictionary:
-	var obstacles: Array = level.get("obstacles", [])
+static func sample_vgate_sensor_aero(aero_pos: Vector2, p_level: Dictionary) -> Dictionary:
+	var obstacles: Array = p_level.get("obstacles", [])
 	var shelves: Array[Dictionary] = []
 	for obs in obstacles:
 		if str(obs.get("gate_kind", "")) == "vertical":
@@ -458,27 +533,33 @@ static func sample_vgate_sensor_aero(aero_pos: Vector2, level: Dictionary) -> Di
 static func raycast_terrain_aero(
 	origin_aero: Vector2,
 	dir_aero: Vector2,
-	level: Dictionary,
-	max_range: float = RAYCAST_MAX_RANGE
+	p_level: Dictionary,
+	max_range: float = RAYCAST_MAX_RANGE,
+	extra_obstacles: Array = []
 ) -> float:
 	var best_dist: float = max_range
-	var pad_x: float = float(level["pad_x"])
-	var pad_y: float = float(level["pad_y"])
-	var half_pad: float = float(level["pad_width"]) * 0.5
+	var pad_x: float = float(p_level["pad_x"])
+	var pad_y: float = float(p_level["pad_y"])
+	var half_pad: float = float(p_level["pad_width"]) * 0.5
 
-	var pad_hit: float = _ray_segment_dist(
-		origin_aero,
-		dir_aero,
-		Vector2(pad_x - half_pad, pad_y),
-		Vector2(pad_x + half_pad, pad_y)
-	)
+	var pad_hit: float = -1.0
+	if is_equal_approx(HazardSim.get_pad_angle_deg(p_level), 0.0):
+		pad_hit = _ray_segment_dist(
+			origin_aero,
+			dir_aero,
+			Vector2(pad_x - half_pad, pad_y),
+			Vector2(pad_x + half_pad, pad_y)
+		)
+	else:
+		var seg: Array[Vector2] = HazardSim.get_pad_segment(p_level)
+		pad_hit = _ray_segment_dist(origin_aero, dir_aero, seg[0], seg[1])
 	if pad_hit >= 0.0 and pad_hit < best_dist:
 		best_dist = pad_hit
 
-	if bool(level.get("starts_on_launch_pad", false)):
-		var lp_x: float = float(level["launch_pad_x"])
-		var lp_y: float = float(level["launch_pad_y"])
-		var lp_half: float = float(level["launch_pad_width"]) * 0.5
+	if bool(p_level.get("starts_on_launch_pad", false)):
+		var lp_x: float = float(p_level["launch_pad_x"])
+		var lp_y: float = float(p_level["launch_pad_y"])
+		var lp_half: float = float(p_level["launch_pad_width"]) * 0.5
 		var lp_hit: float = _ray_segment_dist(
 			origin_aero,
 			dir_aero,
@@ -495,7 +576,7 @@ static func raycast_terrain_aero(
 	elif dir_aero.x < -1e-9:
 		ray_min_x = origin_aero.x + dir_aero.x * best_dist
 
-	var segments: Array = level.get("terrain_segments", [])
+	var segments: Array = p_level.get("terrain_segments", [])
 	for seg in segments:
 		var poly: PackedVector2Array = seg
 		var n_pts: int = poly.size()
@@ -518,8 +599,23 @@ static func raycast_terrain_aero(
 				elif dir_aero.x < -1e-9:
 					ray_min_x = origin_aero.x + dir_aero.x * best_dist
 
-	var obstacles: Array = level.get("obstacles", [])
+	var obstacles: Array = p_level.get("obstacles", [])
 	for obs in obstacles:
+		var ox: float = float(obs["center_x"])
+		var oy: float = float(obs["center_y"])
+		var hw: float = float(obs["width"]) * 0.5
+		var hh: float = float(obs["height"]) * 0.5
+		if ox + hw < ray_min_x - 1e-6 or ox - hw > ray_max_x + 1e-6:
+			continue
+		var d_obs: float = _ray_aabb_dist(origin_aero, dir_aero, ox - hw, oy - hh, ox + hw, oy + hh)
+		if d_obs >= 0.0 and d_obs < best_dist:
+			best_dist = d_obs
+			if dir_aero.x > 1e-9:
+				ray_max_x = origin_aero.x + dir_aero.x * best_dist
+			elif dir_aero.x < -1e-9:
+				ray_min_x = origin_aero.x + dir_aero.x * best_dist
+
+	for obs in extra_obstacles:
 		var ox: float = float(obs["center_x"])
 		var oy: float = float(obs["center_y"])
 		var hw: float = float(obs["width"]) * 0.5
@@ -591,6 +687,7 @@ var level: Dictionary = {}
 var seed_value: int = 0
 var mode: String = "manual"
 var script_source: String = ""
+var capability_mask: int = CapabilityCatalog.ALL_MASK
 var wind_model = WindModel.new()
 var recorder = ThrusterCommand.Recorder.new()
 var vm = DslVm.new()
@@ -607,17 +704,36 @@ var status: String = Scoring.STATUS_RUNNING
 var liftoff_state: String = Scoring.LIFTOFF_NOT_REQUIRED
 var score: int = 0
 var last_off_pad_hit_tick: int = -1000
+var touchdown_v_tangent: float = 0.0
+var touchdown_v_normal: float = 0.0
+var touchdown_rel_angle: float = 0.0
+var pad_tangent_offset: float = 0.0
 var last_telemetry: Dictionary = {}
+var active_projectiles: Array[Dictionary] = []
+var door_trigger_ticks: Dictionary = {}
+var turret_states: Array[Dictionary] = []
 
 
-func start(level_id: String, p_seed: int = -1, p_script_source: String = "") -> Dictionary:
+func start(
+	level_id: String,
+	p_seed: int = -1,
+	p_script_source: String = "",
+	p_capability_mask: int = CapabilityCatalog.ALL_MASK
+) -> Dictionary:
 	var canonical_id: String = LevelDefinitions.resolve_level_id(level_id)
 	if canonical_id.is_empty():
 		return {"ok": false, "error": "Unknown level_id '%s'." % level_id}
+	if not CapabilityCatalog.is_valid_mask(p_capability_mask):
+		return {
+			"ok": false,
+			"error": "Invalid capability_mask %d." % p_capability_mask,
+			"errors": [{"line": 1, "message": "Invalid capability_mask %d." % p_capability_mask}],
+		}
 	seed_value = LevelDefinitions.get_default_seed(canonical_id) if p_seed < 0 else p_seed
 	level = LevelDefinitions.get_level(canonical_id, seed_value)
 	mode = "autopilot" if not p_script_source.is_empty() else "manual"
 	script_source = p_script_source
+	capability_mask = p_capability_mask
 
 	wind_model.configure(str(level["wind_mode"]), seed_value, canonical_id, level)
 	recorder.start(canonical_id, seed_value, mode, script_source)
@@ -635,13 +751,20 @@ func start(level_id: String, p_seed: int = -1, p_script_source: String = "") -> 
 	liftoff_state = Scoring.initial_liftoff_state(level)
 	score = 0
 	last_off_pad_hit_tick = -1000
+	touchdown_v_tangent = 0.0
+	touchdown_v_normal = 0.0
+	touchdown_rel_angle = 0.0
+	pad_tangent_offset = 0.0
+	last_telemetry.clear()
+	active_projectiles.clear()
+	door_trigger_ticks.clear()
+	turret_states = HazardSim.init_turret_states(level)
 
+	vm.reset()
 	if not script_source.is_empty():
-		var compile_res: Dictionary = vm.load_source(script_source)
+		var compile_res: Dictionary = vm.load_source(script_source, capability_mask)
 		if not compile_res["ok"]:
 			return {"ok": false, "errors": compile_res["errors"]}
-	else:
-		vm.reset()
 
 	return {"ok": true}
 
@@ -685,11 +808,18 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 	var effective_cmd: Dictionary = burn_res["effective"]
 
 	var wind_aero: Vector2 = Vector2(float(tel["wind_x"]), float(tel["wind_y"]))
+	var gravity_zones: Array = level.get("gravity_zones", [])
+	var grav_override: Vector2 = (
+		Vector2.INF
+		if gravity_zones.is_empty()
+		else HazardSim.sample_gravity_aero(aero_pos_pre, level)
+	)
 	var dyn: Dictionary = compute_godot_forces_and_torque(
 		effective_cmd,
 		godot_rot,
 		float(level["gravity"]),
-		wind_aero
+		wind_aero,
+		grav_override
 	)
 
 	var accel: Vector2 = dyn["force"] / MASS
@@ -714,8 +844,19 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 		LANDER_HALF_HEIGHT
 	)
 
-	# Obstacle collision check (always active, even prior to full liftoff clearance).
-	var obs_hit: Dictionary = check_obstacle_overlap(aero_pos, level)
+	# Update deterministic switch-activated door triggers before checking closed-door collisions.
+	HazardSim.update_door_triggers(
+		door_trigger_ticks,
+		level,
+		aero_pos,
+		tick,
+		LANDER_HALF_WIDTH,
+		LANDER_HALF_HEIGHT
+	)
+
+	# Obstacle & closed timed-door collision check (always active, even prior to full liftoff clearance).
+	var closed_doors: Array[Dictionary] = HazardSim.get_closed_door_obstacles(level, tick, door_trigger_ticks)
+	var obs_hit: Dictionary = check_obstacle_overlap(aero_pos, level, closed_doors)
 	if obs_hit["hit"]:
 		var obs: Dictionary = obs_hit["obstacle"]
 		var impact_speed: float = aero_vel.length()
@@ -749,8 +890,50 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 		else:
 			godot_pos.y = -candidate_aero_y
 			godot_vel.y = -sign_y * absf(godot_vel.y) * 0.35
+		if _step_turrets_if_active(godot_to_aero_pos(godot_pos), closed_doors):
+			return status
 		tick += 1
 		return _apply_post_step_corridor_or_timeout()
+
+	# Deterministic slowly aiming auto-turrets & projectiles.
+	if _step_turrets_if_active(aero_pos, closed_doors):
+		return status
+
+	# Directional landing pad contact (90 deg left wall, 180 deg ceiling, 270 deg right wall).
+	var is_floor_pad: bool = is_equal_approx(HazardSim.get_pad_angle_deg(level), 0.0)
+	if not is_floor_pad:
+		var dir_pad: Dictionary = HazardSim.evaluate_directional_pad_contact(
+			aero_pos,
+			aero_vel,
+			angle_deg,
+			fuel,
+			initial_fuel,
+			hull_damage,
+			tick,
+			last_off_pad_hit_tick,
+			liftoff_state,
+			level,
+			LANDER_HALF_WIDTH,
+			LANDER_HALF_HEIGHT
+		)
+		if bool(dir_pad.get("contact", false)):
+			godot_pos = aero_to_godot_pos(dir_pad["aero_pos"])
+			var out_vel: Vector2 = dir_pad["aero_vel"]
+			godot_vel = Vector2(out_vel.x, -out_vel.y)
+			hull_damage = float(dir_pad["hull_damage"])
+			last_off_pad_hit_tick = int(dir_pad["last_hit_tick"])
+			if bool(dir_pad.get("terminal", false)):
+				status = str(dir_pad["status"])
+				score = int(dir_pad["score"])
+				if status == Scoring.STATUS_LANDED:
+					touchdown_v_tangent = float(dir_pad.get("touchdown_v_tangent", 0.0))
+					touchdown_v_normal = float(dir_pad.get("touchdown_v_normal", 0.0))
+					touchdown_rel_angle = float(dir_pad.get("touchdown_rel_angle", 0.0))
+					pad_tangent_offset = float(dir_pad.get("pad_tangent_offset", 0.0))
+				godot_ang_vel = 0.0
+				return status
+			tick += 1
+			return _apply_post_step_corridor_or_timeout()
 
 	# Terrain / pad / launch-pad surface contact check at lander foot elevation.
 	var surface_y: float = sample_terrain_height_at(aero_pos.x, level)
@@ -775,8 +958,8 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 
 		var pad_x: float = float(level["pad_x"])
 		var half_pad: float = float(level["pad_width"]) * 0.5
-		var touches_pad: bool = absf(aero_pos.x - pad_x) <= (half_pad + LANDER_HALF_WIDTH)
-		var inside_footprint: bool = Scoring.is_inside_pad_footprint(
+		var touches_pad: bool = is_floor_pad and absf(aero_pos.x - pad_x) <= (half_pad + LANDER_HALF_WIDTH)
+		var inside_footprint: bool = is_floor_pad and Scoring.is_inside_pad_footprint(
 			aero_pos.x,
 			pad_x,
 			float(level["pad_width"]),
@@ -800,6 +983,11 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 			hull_damage = float(td["hull_damage"])
 			status = str(td["status"])
 			score = int(td["score"])
+			if status == Scoring.STATUS_LANDED:
+				touchdown_v_tangent = aero_vel.x
+				touchdown_v_normal = aero_vel.y
+				touchdown_rel_angle = HazardSim.wrap_half_open_angle_deg(angle_deg)
+				pad_tangent_offset = aero_pos.x - pad_x
 			godot_vel = Vector2.ZERO
 			godot_ang_vel = 0.0
 			return status
@@ -827,6 +1015,34 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 	return _apply_post_step_corridor_or_timeout()
 
 
+func _step_turrets_if_active(p_aero_pos: Vector2, closed_doors: Array[Dictionary]) -> bool:
+	if level.get("turrets", []).is_empty() and active_projectiles.is_empty():
+		return false
+	var proj_res: Dictionary = HazardSim.step_turrets_and_projectiles(
+		active_projectiles,
+		level,
+		tick,
+		FIXED_DT,
+		p_aero_pos,
+		LANDER_HALF_WIDTH,
+		LANDER_HALF_HEIGHT,
+		closed_doors,
+		turret_states
+	)
+	active_projectiles = proj_res["projectiles"]
+	turret_states = proj_res["turret_states"]
+	var proj_dmg: float = float(proj_res["damage_dealt"])
+	if proj_dmg > 0.0:
+		hull_damage += proj_dmg
+		if hull_damage >= Scoring.DESTROY_DAMAGE_THRESHOLD:
+			status = Scoring.STATUS_DESTROYED
+			score = 0
+			godot_vel = Vector2.ZERO
+			godot_ang_vel = 0.0
+			return true
+	return false
+
+
 func _apply_post_step_corridor_or_timeout() -> String:
 	var aero_pos_post: Vector2 = godot_to_aero_pos(godot_pos)
 	var post_check: Dictionary = Scoring.check_corridor_or_timeout(aero_pos_post.x, aero_pos_post.y, tick, level)
@@ -842,11 +1058,19 @@ func _sample_telemetry() -> Dictionary:
 	var down_dir: Vector2 = Vector2(0.0, -1.0)
 	var left_dir: Vector2 = Vector2(-sin(deg_to_rad(CLEARANCE_ANGLE_DEG)), -cos(deg_to_rad(CLEARANCE_ANGLE_DEG)))
 	var right_dir: Vector2 = Vector2(sin(deg_to_rad(CLEARANCE_ANGLE_DEG)), -cos(deg_to_rad(CLEARANCE_ANGLE_DEG)))
+	var closed_doors: Array[Dictionary] = HazardSim.get_closed_door_obstacles(level, tick, door_trigger_ticks)
 
-	var alt: float = raycast_terrain_aero(origin_foot, down_dir, level)
-	var clr_l: float = raycast_terrain_aero(aero_pos, left_dir, level)
-	var clr_r: float = raycast_terrain_aero(aero_pos, right_dir, level)
-	var lidar: Dictionary = sample_axis_lidar_aero(aero_pos, float(level["pad_x"]) - aero_pos.x, level, alt)
+	var alt: float = raycast_terrain_aero(origin_foot, down_dir, level, RAYCAST_MAX_RANGE, closed_doors)
+	var clr_l: float = raycast_terrain_aero(aero_pos, left_dir, level, RAYCAST_MAX_RANGE, closed_doors)
+	var clr_r: float = raycast_terrain_aero(aero_pos, right_dir, level, RAYCAST_MAX_RANGE, closed_doors)
+	var lidar: Dictionary = sample_axis_lidar_aero(
+		aero_pos,
+		float(level["pad_x"]) - aero_pos.x,
+		level,
+		alt,
+		closed_doors,
+		float(level["pad_y"]) - aero_pos.y
+	)
 	var wind_aero: Vector2 = wind_model.sample_wind(alt, float(tick) * FIXED_DT, aero_pos.x)
 
 	return build_telemetry(
@@ -862,17 +1086,26 @@ func _sample_telemetry() -> Dictionary:
 		clr_r,
 		level,
 		tick,
-		lidar
+		lidar,
+		closed_doors,
+		active_projectiles,
+		door_trigger_ticks
 	)
 
 
 func get_summary() -> Dictionary:
 	var aero_pos: Vector2 = godot_to_aero_pos(godot_pos)
 	var aero_vel: Vector2 = godot_to_aero_vel(godot_vel)
+	var vm_limits: Dictionary = CapabilityCatalog.get_vm_limits_for_mask(capability_mask)
 	var summary: Dictionary = {
 		"level_id": str(level.get("level_id", "")),
+		"level_name": str(level.get("display_name", "")),
+		"level_difficulty": str(level.get("difficulty", "")),
+		"level_number": int(level.get("level_number", 0)),
 		"seed": seed_value,
 		"mode": mode,
+		"capability_mask": capability_mask,
+		"vm_tier": int(vm_limits["vm_tier"]),
 		"status": status,
 		"liftoff_state": liftoff_state,
 		"wind_zone": str(level.get("wind_zone", "")),
@@ -889,6 +1122,12 @@ func get_summary() -> Dictionary:
 		"fuel_remaining": fuel,
 		"hull_damage": hull_damage,
 		"command_count": recorder.input_log.size(),
+		"avg_gas_per_tick": vm.get_avg_gas_per_tick(),
+		"script_instructions": vm.get_instruction_count(),
+		"touchdown_v_tangent": touchdown_v_tangent,
+		"touchdown_v_normal": touchdown_v_normal,
+		"touchdown_rel_angle": touchdown_rel_angle,
+		"pad_tangent_offset": pad_tangent_offset,
 	}
 	var run_hash: String = compute_run_hash(summary)
 	summary["hash"] = run_hash
@@ -901,8 +1140,11 @@ func build_verification_record() -> Dictionary:
 	var replay: Dictionary = recorder.export_replay()
 	return {
 		"level_id": str(summary["level_id"]),
+		"level_difficulty": str(summary["level_difficulty"]),
+		"level_number": int(summary["level_number"]),
 		"seed": int(summary["seed"]),
 		"mode": str(summary["mode"]),
+		"capability_mask": int(summary["capability_mask"]),
 		"script": str(replay["script"]),
 		"input_log": replay["input_log"],
 		"status": str(summary["status"]),

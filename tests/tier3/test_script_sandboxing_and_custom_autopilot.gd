@@ -7,7 +7,7 @@ const SimController = preload("res://core/sim/simulation_controller.gd")
 const ScoreVerifier = preload("res://core/sim/score_verifier.gd")
 const StarterTemplate = preload("res://core/sim/starter_template.gd")
 const ThrusterCommand = preload("res://core/sim/thruster_command.gd")
-const PersonalBests = preload("res://core/sim/personal_bests.gd")
+const SaveManagerV2 = preload("res://core/progression/save_manager_v2.gd")
 const MainUiScene = preload("res://scenes/ui/main_ui.tscn")
 
 # Independent blind-sensor autopilot for Level 4 (distinct from LEVEL_4_STARTER):
@@ -411,13 +411,15 @@ func _test_ui_console_ring_buffer_level4_logs_and_shift_limiter(tree_root: Windo
 	var tmp_pb: String = "user://test_tier3_level4_pb.json"
 	if FileAccess.file_exists(tmp_pb):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_pb))
+	if FileAccess.file_exists(tmp_pb + ".save_v2.json"):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_pb + ".save_v2.json"))
 	var ui: Control = MainUiScene.instantiate()
 	_assert_true(ui != null, "MainUi scene must instantiate for Tier 3 UI check")
 	if ui == null:
 		return true
+	ui.set_personal_bests_path(tmp_pb)
 	if tree_root != null:
 		tree_root.add_child(ui)
-	ui.set_personal_bests_path(tmp_pb)
 
 	var bridge = ui.get_web_bridge()
 	var ctrl: Node2D = ui.get_simulation_controller()
@@ -429,6 +431,7 @@ func _test_ui_console_ring_buffer_level4_logs_and_shift_limiter(tree_root: Windo
 	)
 
 	# Act 1: Run full multi-thousand-tick Level 4 flight through MainUi + SimulationController
+	_assert_true(ui.load_receipt_or_seed_text("triple_gate:4049")["ok"], "Select triple_gate before loading instrumented Level 4 script")
 	var load_res: Dictionary = bridge.qa_load_script(instrumented_l4)
 	_assert_true(load_res["ok"], "Instrumented Level 4 script must compile in MainUi")
 	var start_res: Dictionary = bridge.qa_start_run("triple_gate", 4049, "autopilot")
@@ -465,9 +468,9 @@ func _test_ui_console_ring_buffer_level4_logs_and_shift_limiter(tree_root: Windo
 	)
 	_assert_eq(str(modal_state["feedback_text"]), "Receipt copied to clipboard", "Level 4 Copy Receipt must show clipboard confirmation")
 
-	var reloaded_pb = PersonalBests.new(tmp_pb)
-	var saved_l4_pb: Dictionary = reloaded_pb.get_seed_best("triple_gate", "autopilot", 4049)
-	_assert_eq(int(saved_l4_pb.get("best_score", -1)), int(summary["score"]), "Persisted Level 4 seed PB score must match verified run")
+	var reloaded_save = SaveManagerV2.new(tmp_pb + ".save_v2.json", tmp_pb + ".v1_none.json", true)
+	var saved_l4_pb: Dictionary = reloaded_save.get_best_replay_for_seed("triple_gate", "autopilot", 4049)
+	_assert_eq(int(saved_l4_pb.get("score", -1)), int(summary["score"]), "Persisted Level 4 seed PB score must match verified run")
 	_assert_eq(str(saved_l4_pb.get("run_hash", "")), expected_hash, "Persisted Level 4 seed PB run_hash must match verified run")
 	_assert_true(bool(saved_l4_pb.get("verified", false)), "Persisted Level 4 seed PB must record verified=true")
 
@@ -506,4 +509,6 @@ func _test_ui_console_ring_buffer_level4_logs_and_shift_limiter(tree_root: Windo
 	ui.free()
 	if FileAccess.file_exists(tmp_pb):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_pb))
+	if FileAccess.file_exists(tmp_pb + ".save_v2.json"):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_pb + ".save_v2.json"))
 	return true

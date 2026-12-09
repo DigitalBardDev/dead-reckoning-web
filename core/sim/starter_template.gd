@@ -235,7 +235,63 @@ fn on_tick() {
 """
 
 
+const V2_BASE_STARTER: String = """# Dead Reckoning v2 — Base Telemetry Starter Autopilot (VM Tier 1 compatible)
+# Uses only base_telemetry sensors & basic math so it runs on E01 out of the box.
+# Thruster API: set_thrust(up, left, right, cw, ccw, [down]) (6th down arg is optional, 0.0..1.0).
+fn on_tick() {
+	let abs_dx = abs(dx_to_pad)
+	let max_vx = 28.0
+	if abs_dx < 90.0 {
+		max_vx = 10.0
+	}
+	let target_vx = clamp(dx_to_pad * 0.16, -max_vx, max_vx)
+	let vx_err = target_vx - vx
+	let lat_cmd = (vx_err * 1.45 * mass) / max_thrust_lat
+	let right_cmd = clamp(lat_cmd, 0.0, 1.0)
+	let left_cmd = clamp(-lat_cmd, 0.0, 1.0)
+
+	let target_vy = -12.0
+	if abs_dx > 50.0 {
+		if altitude < 110.0 {
+			target_vy = 12.0
+		} elif altitude < 150.0 {
+			target_vy = 0.0
+		}
+	} else {
+		if altitude < 55.0 {
+			target_vy = -2.2
+		} elif altitude < 150.0 {
+			target_vy = -5.5
+		}
+	}
+
+	let hover_up = (3.72 * mass) / max_thrust_up
+	let up_cmd = clamp(hover_up + (target_vy - vy) * 0.25, 0.0, 1.0)
+
+	let rot_cmd = (-angle * 0.08) - (angular_vel * 0.04)
+	let cw_cmd = clamp(rot_cmd, 0.0, 1.0)
+	let ccw_cmd = clamp(-rot_cmd, 0.0, 1.0)
+
+	if tick % 60.0 == 0.0 {
+		debug("alt", altitude)
+		debug("dx", dx_to_pad)
+	}
+
+	set_thrust(up_cmd, left_cmd, right_cmd, cw_cmd, ccw_cmd)
+}
+"""
+
+
 static func get_template_for_level(level_id: String) -> String:
+	var upper: String = level_id.strip_edges().to_upper()
+	if (
+		upper.begins_with("E0")
+		or upper.begins_with("M0")
+		or upper.begins_with("H0")
+		or upper.begins_with("XH")
+		or upper.begins_with("EX")
+	):
+		return V2_BASE_STARTER
 	match level_id:
 		"crosswind", "medium":
 			return LEVEL_2_STARTER

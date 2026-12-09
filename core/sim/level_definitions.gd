@@ -1,6 +1,8 @@
 extends RefCounted
 
 const WindModel = preload("res://core/sim/wind_model.gd")
+const HazardSim = preload("res://core/sim/hazard_simulation.gd")
+const CampaignLevelsV2 = preload("res://core/sim/campaign_levels_v2.gd")
 
 const LEVEL_ORDER: PackedStringArray = [
 	"calibration",
@@ -36,7 +38,7 @@ const CORRIDOR_MAX_X: float = 800.0
 const CORRIDOR_MIN_Y: float = -120.0
 const CORRIDOR_MAX_Y: float = 700.0
 const MIN_INITIAL_FUEL: float = 80.0
-const MAX_INITIAL_FUEL: float = 260.0
+const MAX_INITIAL_FUEL: float = 320.0
 const REF_MASS: float = 1000.0
 const REF_MAX_THRUST_UP: float = 18000.0
 const REF_MAX_THRUST_LAT: float = 4500.0
@@ -49,19 +51,29 @@ static func resolve_level_id(level_id: String) -> String:
 		return level_id
 	if LEVEL_ALIASES.has(level_id):
 		return str(LEVEL_ALIASES[level_id])
-	return ""
+	return CampaignLevelsV2.resolve_v2_level_id(level_id)
 
 
 static func has_level(level_id: String) -> bool:
 	return not resolve_level_id(level_id).is_empty()
 
 
+static func is_v2_level(level_id: String) -> bool:
+	return CampaignLevelsV2.is_v2_level_id(level_id)
+
+
 static func get_all_level_ids() -> PackedStringArray:
 	return LEVEL_ORDER
 
 
+static func get_v2_level_ids() -> PackedStringArray:
+	return CampaignLevelsV2.get_all_v2_level_ids()
+
+
 static func get_default_seed(level_id: String) -> int:
 	var canonical: String = resolve_level_id(level_id)
+	if CampaignLevelsV2.is_v2_level_id(canonical):
+		return CampaignLevelsV2.get_default_seed(canonical)
 	return int(DEFAULT_SEEDS.get(canonical, 1001))
 
 
@@ -75,17 +87,20 @@ static func get_level(level_id: String, run_seed: int = -1) -> Dictionary:
 	layout_rng.seed = WindModel.derive_stream_seed(canonical, effective_seed, "layout")
 
 	var level: Dictionary = {}
-	match canonical:
-		"calibration":
-			level = _build_level_1(effective_seed, layout_rng)
-		"crosswind":
-			level = _build_level_2(effective_seed, layout_rng)
-		"takeoff_obstacle":
-			level = _build_level_3(effective_seed, layout_rng)
-		"triple_gate":
-			level = _build_level_4(effective_seed, layout_rng)
-		_:
-			return {}
+	if CampaignLevelsV2.is_v2_level_id(canonical):
+		level = CampaignLevelsV2.build_level(canonical, effective_seed, layout_rng)
+	else:
+		match canonical:
+			"calibration":
+				level = _build_level_1(effective_seed, layout_rng)
+			"crosswind":
+				level = _build_level_2(effective_seed, layout_rng)
+			"takeoff_obstacle":
+				level = _build_level_3(effective_seed, layout_rng)
+			"triple_gate":
+				level = _build_level_4(effective_seed, layout_rng)
+			_:
+				return {}
 
 	level["initial_fuel"] = compute_initial_fuel(level)
 	return level
@@ -162,8 +177,21 @@ static func compute_initial_fuel(level: Dictionary) -> float:
 		reserve_factor = 1.70
 	elif difficulty == "hard":
 		reserve_factor = 1.80 if not gates.is_empty() else 1.75
+	elif difficulty == "extra_hard":
+		reserve_factor = 1.75
+	elif difficulty == "extreme":
+		reserve_factor = 1.75
 
-	var raw_fuel: float = (vertical_fuel + lateral_fuel + wind_fuel) * reserve_factor
+	var hazard_fuel: float = 0.0
+	if bool(level.get("is_v2_campaign", false)):
+		var pad_angle: float = float(level.get("pad_angle_deg", 0.0))
+		if not is_equal_approx(pad_angle, 0.0):
+			hazard_fuel += 18.0
+		hazard_fuel += float(level.get("timed_doors", []).size()) * 6.0
+		hazard_fuel += float(level.get("gravity_zones", []).size()) * 10.0
+		hazard_fuel += float(level.get("turrets", []).size()) * 5.0
+
+	var raw_fuel: float = (vertical_fuel + lateral_fuel + wind_fuel + hazard_fuel) * reserve_factor
 	return snappedf(clampf(raw_fuel, MIN_INITIAL_FUEL, MAX_INITIAL_FUEL), 0.5)
 
 
@@ -183,15 +211,27 @@ static func validate_level_invariants(level: Dictionary) -> Dictionary:
 	var pad_x: float = float(level.get("pad_x", 0.0))
 	var pad_y: float = float(level.get("pad_y", 0.0))
 	var pad_width: float = float(level.get("pad_width", 0.0))
-	var pad_left: float = pad_x - pad_width * 0.5
-	var pad_right: float = pad_x + pad_width * 0.5
+	var pad_angle: float = float(level.get("pad_angle_deg", 0.0))
+	var is_wall_pad: bool = is_equal_approx(pad_angle, 90.0) or is_equal_approx(pad_angle, 270.0)
+	var is_ceiling_pad: bool = is_equal_approx(pad_angle, 180.0)
+	var pad_left: float = (pad_x - 24.0) if is_wall_pad else (pad_x - pad_width * 0.5)
+	var pad_right: float = (pad_x + 24.0) if is_wall_pad else (pad_x + pad_width * 0.5)
 
+	if not (is_equal_approx(pad_angle, 0.0) or is_equal_approx(pad_angle, 90.0) or is_equal_approx(pad_angle, 180.0) or is_equal_approx(pad_angle, 270.0)):
+		errors.append("Unsupported pad_angle_deg %.1f (expected 0, 90, 180, or 270)." % pad_angle)
 	if pad_width < (LANDER_HALF_WIDTH_REF * 2.0 + 60.0):
 		errors.append("Landing pad width %.1f is below minimum safe margin." % pad_width)
 	if pad_left < min_x + 100.0 or pad_right > max_x - 100.0:
 		errors.append("Landing pad [%.1f, %.1f] violates corridor horizontal margin." % [pad_left, pad_right])
-	if pad_y < min_y + 40.0 or pad_y > max_y - 220.0:
-		errors.append("Landing pad elevation %.1f violates vertical margin." % pad_y)
+	if is_ceiling_pad:
+		if pad_y < min_y + 120.0 or pad_y > max_y - 80.0:
+			errors.append("Ceiling pad elevation %.1f violates vertical margin." % pad_y)
+	elif is_wall_pad:
+		if (pad_y - pad_width * 0.5) < min_y + 80.0 or (pad_y + pad_width * 0.5) > max_y - 80.0:
+			errors.append("Wall pad vertical span around %.1f violates corridor margin." % pad_y)
+	else:
+		if pad_y < min_y + 40.0 or pad_y > max_y - 220.0:
+			errors.append("Landing pad elevation %.1f violates vertical margin." % pad_y)
 
 	var spawn: Vector2 = level.get("spawn_pos", Vector2.ZERO)
 	if spawn.x <= min_x + 40.0 or spawn.x >= max_x - 40.0 or spawn.y <= min_y + 10.0 or spawn.y >= max_y - 40.0:
@@ -221,7 +261,10 @@ static func validate_level_invariants(level: Dictionary) -> Dictionary:
 		if absf(spawn.x - lp_x) > 1.0 or absf((spawn.y - LANDER_HALF_HEIGHT_REF) - lp_y) > 1.0:
 			errors.append("Launch-pad spawn must place lander feet flush on launch pad.")
 		var lp_right: float = lp_x + lp_w * 0.5
-		if lp_right >= pad_left - 180.0:
+		if is_wall_pad or is_ceiling_pad:
+			if absf(pad_x - lp_x) < (lp_w * 0.5 + 180.0):
+				errors.append("Launch pad and directional target pad are too close.")
+		elif lp_right >= pad_left - 180.0:
 			errors.append("Launch pad and target pad are too close.")
 
 	# Verify obstacles do not intersect pads and preserve a navigable corridor.
@@ -289,14 +332,214 @@ static func validate_level_invariants(level: Dictionary) -> Dictionary:
 		if gates.size() != 3 or v_gate_count != 1 or h_gate_count != 2:
 			errors.append("Level 4 must define exactly 1 vertical gate and 2 horizontal gates.")
 
+	var timed_doors: Array = level.get("timed_doors", [])
+	for d in timed_doors:
+		if float(d.get("width", 0.0)) <= 0.0 or float(d.get("height", 0.0)) <= 0.0:
+			errors.append("Timed door '%s' has non-positive dimensions." % str(d.get("id", "")))
+		var d_mode: String = str(d.get("mode", "timed"))
+		if d_mode == "switch":
+			var tx: float = float(d.get("trigger_x", 0.0))
+			var ty: float = float(d.get("trigger_y", 0.0))
+			var tr: float = float(d.get("trigger_radius", 0.0))
+			if tr < 24.0:
+				errors.append("Switch door '%s' trigger_radius %.1f is below 24.0 minimum." % [str(d.get("id", "")), tr])
+			if tx <= min_x + 30.0 or tx >= max_x - 30.0 or ty <= min_y + 30.0 or ty >= max_y - 30.0:
+				errors.append("Switch door '%s' trigger (%.1f, %.1f) is outside corridor bounds." % [str(d.get("id", "")), tx, ty])
+		else:
+			var period: int = int(d.get("period_ticks", 0))
+			var open_dur: int = int(d.get("open_duration_ticks", 0))
+			if period < 30 or open_dur < 20 or open_dur >= period:
+				errors.append("Timed door '%s' has invalid cycle timing (%d / %d)." % [str(d.get("id", "")), open_dur, period])
+
+	var gravity_zones: Array = level.get("gravity_zones", [])
+	for gz in gravity_zones:
+		var gz_min_x: float = float(gz.get("min_x", 0.0))
+		var gz_max_x: float = float(gz.get("max_x", 0.0))
+		var gz_min_y: float = float(gz.get("min_y", 0.0))
+		var gz_max_y: float = float(gz.get("max_y", 0.0))
+		if gz_max_x <= gz_min_x or gz_max_y <= gz_min_y:
+			errors.append("Gravity zone '%s' has invalid bounds." % str(gz.get("id", "")))
+		if absf(float(gz.get("gx", 0.0))) > 12.0 or absf(float(gz.get("gy", 0.0))) > 16.0:
+			errors.append("Gravity zone '%s' exceeds controllable acceleration cap." % str(gz.get("id", "")))
+
+	var turrets: Array = level.get("turrets", [])
+	for t in turrets:
+		var t_pos := Vector2(float(t.get("pos_x", 0.0)), float(t.get("pos_y", 0.0)))
+		var dir_len: float = Vector2(float(t.get("dir_x", 0.0)), float(t.get("dir_y", 0.0))).length()
+		if dir_len < 1e-4:
+			errors.append("Turret '%s' has zero firing direction." % str(t.get("id", "")))
+		if int(t.get("interval_ticks", 0)) < 30 or float(t.get("projectile_speed", 0.0)) <= 0.0:
+			errors.append("Turret '%s' has invalid cadence or projectile speed." % str(t.get("id", "")))
+		if t_pos.distance_to(spawn) < 60.0:
+			errors.append("Turret '%s' is too close to spawn position." % str(t.get("id", "")))
+		for obs in obstacles:
+			var ox: float = float(obs["center_x"])
+			var oy: float = float(obs["center_y"])
+			var ohw: float = float(obs["width"]) * 0.5 + 8.0
+			var ohh: float = float(obs["height"]) * 0.5 + 8.0
+			if absf(t_pos.x - ox) <= ohw and absf(t_pos.y - oy) <= ohh:
+				errors.append("Turret '%s' overlaps obstacle '%s'." % [str(t.get("id", "")), str(obs.get("id", ""))])
+
 	var init_fuel: float = float(level.get("initial_fuel", 0.0))
 	if init_fuel < MIN_INITIAL_FUEL or init_fuel > MAX_INITIAL_FUEL:
 		errors.append("Initial fuel %.1f is outside allowed range [%.1f, %.1f]." % [init_fuel, MIN_INITIAL_FUEL, MAX_INITIAL_FUEL])
+
+	if bool(level.get("is_v2_campaign", false)):
+		_validate_campaign_design_rules(level, errors)
 
 	return {
 		"ok": errors.is_empty(),
 		"errors": errors,
 	}
+
+
+static func _validate_campaign_design_rules(level: Dictionary, errors: Array[String]) -> void:
+	var pad_x: float = float(level.get("pad_x", 0.0))
+	var pad_y: float = float(level.get("pad_y", 0.0))
+	var pad_w: float = float(level.get("pad_width", 0.0))
+	var pad_ang: float = float(level.get("pad_angle_deg", 0.0))
+	var is_wall: bool = is_equal_approx(pad_ang, 90.0) or is_equal_approx(pad_ang, 270.0)
+	var is_ceil: bool = is_equal_approx(pad_ang, 180.0)
+	var spawn: Vector2 = level.get("spawn_pos", Vector2.ZERO)
+	var g_n: float = float(level.get("gravity", GRAVITY_1G)) * REF_MASS
+	var wz_mode: String = str(level.get("wind_mode", WindModel.MODE_CALM))
+	var wz_type: String = str(level.get("wind_zone", ""))
+	var wz_cx: float = float(level.get("wind_zone_center_x", 0.0))
+	var wz_r: float = float(level.get("wind_zone_radius", 0.0))
+	var obstacles: Array = level.get("obstacles", [])
+	var timed_doors: Array = level.get("timed_doors", [])
+	var gravity_zones: Array = level.get("gravity_zones", [])
+	var turrets: Array = level.get("turrets", [])
+
+	# R1: Pad approach & anti-slide pocket
+	if is_wall and absf(pad_x) > 560.0:
+		errors.append("R1a: Wall pad X %.1f exceeds inward margin cap (+/-560)." % pad_x)
+	if wz_mode == WindModel.MODE_LOCALIZED and wz_type == "landing":
+		var wm = WindModel.new()
+		wm.configure(wz_mode, int(level.get("seed", 0)), str(level.get("level_id", "")), level)
+		var w_pad: Vector2 = wm.sample_wind(pad_y, 0.0, pad_x)
+		if w_pad.length() > 1.0:
+			errors.append("R1b: Localized landing wind (%.0f N) encroaches on pad face." % w_pad.length())
+	for gz in gravity_zones:
+		var gmin: float = float(gz.get("min_x", 0.0))
+		var gmax: float = float(gz.get("max_x", 0.0))
+		if is_equal_approx(pad_ang, 90.0) and gmin < pad_x + 180.0:
+			errors.append("R1c: Gravity zone '%s' encroaches on 90 deg wall pad clearance." % str(gz.get("id", "")))
+		elif is_equal_approx(pad_ang, 270.0) and gmax > pad_x - 180.0:
+			errors.append("R1c: Gravity zone '%s' encroaches on 270 deg wall pad clearance." % str(gz.get("id", "")))
+		elif is_ceil and (gmax > pad_x - pad_w * 0.5 - 55.0) and (gmin < pad_x + pad_w * 0.5 + 55.0):
+			errors.append("R1c: Gravity zone '%s' encroaches on 180 deg ceiling pad approach." % str(gz.get("id", "")))
+		elif (not is_wall) and (not is_ceil) and (gmax > pad_x - pad_w * 0.5 - 70.0) and (gmin < pad_x + pad_w * 0.5 + 70.0):
+			errors.append("R1c: Gravity zone '%s' encroaches on floor pad approach." % str(gz.get("id", "")))
+
+	# R2: Gate staging & open-window margin
+	var gate_xs: Array[float] = []
+	var gate_hws: Array[float] = []
+	for i in range(0, obstacles.size(), 2):
+		if i + 1 >= obstacles.size():
+			break
+		var gx: float = float(obstacles[i]["center_x"])
+		var ghw: float = float(obstacles[i]["width"]) * 0.5
+		var gb: float = float(obstacles[i]["center_y"]) + float(obstacles[i]["height"]) * 0.5
+		var gt: float = float(obstacles[i + 1]["center_y"]) - float(obstacles[i + 1]["height"]) * 0.5
+		gate_xs.append(gx)
+		gate_hws.append(ghw)
+		if (gt - gb) < 155.0:
+			errors.append("R2c: Gate %d vertical aperture %.1f is below 155.0 minimum." % [i / 2 + 1, gt - gb])
+		if absf(gx - spawn.x) < 140.0:
+			errors.append("R2b: Gate %d is too close to spawn (%.1f < 140.0)." % [i / 2 + 1, absf(gx - spawn.x)])
+	if gate_xs.size() == 2 and absf(gate_xs[1] - gate_xs[0]) < 220.0:
+		errors.append("R2b: Sequential gates are too close (%.1f < 220.0)." % absf(gate_xs[1] - gate_xs[0]))
+	for d in timed_doors:
+		var dx: float = float(d.get("center_x", 0.0))
+		var matched: bool = false
+		for gx in gate_xs:
+			if absf(dx - gx) <= 2.0:
+				matched = true
+				break
+		if not matched:
+			errors.append("R2a: Door '%s' has no matching obstacle gate." % str(d.get("id", "")))
+		if str(d.get("mode", "timed")) == "timed":
+			var per: int = int(d.get("period_ticks", 0))
+			var op: int = int(d.get("open_duration_ticks", 0))
+			if op < 165 or (per > 0 and float(op) / float(per) < 0.50):
+				errors.append("R2c: Timed door '%s' window (%d/%d) is below minimum." % [str(d.get("id", "")), op, per])
+		else:
+			var tdx: float = absf(float(d.get("trigger_x", dx)) - dx)
+			var tsp: float = absf(float(d.get("trigger_x", dx)) - spawn.x)
+			if tdx < 130.0 or tsp < 70.0:
+				errors.append("R2c: Switch door '%s' trigger violates standoff margins." % str(d.get("id", "")))
+
+	# R3: Corridor & multi-force separation
+	for i in range(gravity_zones.size()):
+		for j in range(i + 1, gravity_zones.size()):
+			var a_min: float = float(gravity_zones[i]["min_x"])
+			var a_max: float = float(gravity_zones[i]["max_x"])
+			var b_min: float = float(gravity_zones[j]["min_x"])
+			var b_max: float = float(gravity_zones[j]["max_x"])
+			if a_max + 20.0 > b_min and b_max + 20.0 > a_min:
+				errors.append("R3b: Gravity zones '%s' and '%s' overlap or lack 20 px separation." % [str(gravity_zones[i]["id"]), str(gravity_zones[j]["id"])])
+	for d in timed_doors:
+		if str(d.get("mode", "timed")) != "timed":
+			continue
+		var dcx: float = float(d["center_x"])
+		var dhw: float = float(d["width"]) * 0.5 + 3.0
+		var app_left: bool = spawn.x < dcx
+		var near_face: float = (dcx - dhw) if app_left else (dcx + dhw)
+		var p_lo: float = (near_face - 100.0) if app_left else (near_face + 35.0)
+		var p_hi: float = (near_face - 35.0) if app_left else (near_face + 100.0)
+		for gz in gravity_zones:
+			var gkind: String = str(gz.get("kind", ""))
+			if gkind != "high_g" and gkind != "sideways":
+				continue
+			var ov: float = minf(float(gz["max_x"]), p_hi) - maxf(float(gz["min_x"]), p_lo)
+			if ov > 15.0:
+				errors.append("R3a: Gravity zone '%s' intrudes %.0f px into pre-gate staging of '%s'." % [str(gz["id"]), ov, str(d["id"])])
+	if wz_mode == WindModel.MODE_LOCALIZED and not gravity_zones.is_empty():
+		var wm_chk = WindModel.new()
+		wm_chk.configure(wz_mode, int(level.get("seed", 0)), str(level.get("level_id", "")), level)
+		if wm_chk.get_direction_state() != WindModel.DIR_CALM:
+			for gz in gravity_zones:
+				var ov_w: float = minf(float(gz["max_x"]), wz_cx + wz_r) - maxf(float(gz["min_x"]), wz_cx - wz_r)
+				if ov_w > 60.0:
+					errors.append("R3b: Localized wind stacks %.0f px onto gravity zone '%s'." % [ov_w, str(gz["id"])])
+
+	# R4: Turret sightline fairness
+	var dock_pt: Vector2 = Vector2(pad_x, pad_y) + HazardSim.get_pad_normal(pad_ang) * 36.0
+	for i in range(turrets.size()):
+		var t: Dictionary = turrets[i]
+		var tx: float = float(t["pos_x"])
+		var ty: float = float(t["pos_y"])
+		var er: float = float(t.get("engage_range", 9999.0))
+		var cone: float = float(t.get("cone_half_deg", 81.0))
+		if er > 480.0 or cone > 52.0 or int(t.get("interval_ticks", 0)) < 120 or float(t.get("projectile_damage", 99.0)) > 30.0:
+			errors.append("R4a: Turret '%s' violates local-sector cadence/range/damage bounds." % str(t.get("id", "")))
+		var d_dock: float = Vector2(tx, ty).distance_to(dock_pt)
+		if d_dock <= er:
+			var to_d: Vector2 = dock_pt - Vector2(tx, ty)
+			var ref_a: float = -PI * 0.5 if str(t.get("mount", "")) == "ceiling" else PI * 0.5
+			if absf(wrapf(atan2(to_d.y, to_d.x) - ref_a, -PI, PI)) <= deg_to_rad(cone + 4.0):
+				errors.append("R4b: Turret '%s' covers landing pad docking point." % str(t.get("id", "")))
+		for g_idx in range(gate_xs.size()):
+			if absf(tx - gate_xs[g_idx]) < (gate_hws[g_idx] + 65.0):
+				errors.append("R4c: Turret '%s' sits too close to gate %d." % [str(t.get("id", "")), g_idx + 1])
+		for j in range(i + 1, turrets.size()):
+			if absf(tx - float(turrets[j]["pos_x"])) < 140.0:
+				errors.append("R4c: Turrets '%s' and '%s' create stacked crossfire." % [str(t.get("id", "")), str(turrets[j].get("id", ""))])
+
+	# R5: Gravity & thruster authority margins
+	if g_n > REF_MAX_THRUST_UP * 0.45:
+		errors.append("R5a: Ambient gravity %.0f N exceeds 45%% of main thruster authority." % g_n)
+	if is_ceil and g_n > 9000.0 * 0.80:
+		errors.append("R5a: Ceiling-pad gravity %.0f N exceeds 80%% of down-thruster authority." % g_n)
+	if is_wall and g_n > REF_MAX_THRUST_LAT:
+		if float(level.get("safe_vx", 0.0)) < 2.5 or float(level.get("safe_vy", 0.0)) < 3.8 or float(level.get("safe_angle", 0.0)) < 10.0 or pad_w < 118.0:
+			errors.append("R5a: High-G wall pad lacks ballistic-flare landing tolerances or pad width.")
+	for gz in gravity_zones:
+		if str(gz.get("kind", "")) == "high_g":
+			var tot_g: float = (float(level.get("gravity", GRAVITY_1G)) + absf(float(gz.get("gy", 0.0)))) * REF_MASS
+			if tot_g > REF_MAX_THRUST_UP * 0.72:
+				errors.append("R5a: Combined high_g force %.0f N exceeds 72%% of main thruster." % tot_g)
 
 
 # Level 1 (Easy): 1g gravity, 0 wind, pronounced elevation-change side-scrolling terrain, clear pad.

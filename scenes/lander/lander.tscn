@@ -40,6 +40,12 @@ position = Vector2(0, 10)
 color = Color(1, 0.62, 0.16, 0.92)
 polygon = PackedVector2Array(-6, 0, 6, 0, 0, 24)
 
+[node name="PlumeDown" type="Polygon2D" parent="Visuals"]
+visible = false
+position = Vector2(0, -18)
+color = Color(0.56, 0.86, 1, 0.92)
+polygon = PackedVector2Array(-4, 0, 4, 0, 0, -16)
+
 [node name="PlumeLeft" type="Polygon2D" parent="Visuals"]
 visible = false
 position = Vector2(13, 0)

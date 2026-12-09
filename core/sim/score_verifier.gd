@@ -3,6 +3,7 @@ extends RefCounted
 const LevelDefinitions = preload("res://core/sim/level_definitions.gd")
 const Scoring = preload("res://core/sim/scoring.gd")
 const SimState = preload("res://core/sim/simulation_state.gd")
+const CapabilityCatalog = preload("res://core/progression/capability_catalog.gd")
 
 const RESULT_VERIFIED: String = "VERIFIED"
 const RESULT_MISMATCH: String = "MISMATCH"
@@ -65,7 +66,20 @@ static func verify_run(report: Dictionary) -> Dictionary:
 	var reported_score: int = int(score_parsed["value"])
 	var reported_tick: int = int(tick_parsed["value"])
 
+	var cap_mask: int = CapabilityCatalog.ALL_MASK
+	if report.has("capability_mask"):
+		var cap_parsed: Dictionary = _parse_strict_int(report["capability_mask"])
+		if not cap_parsed["ok"]:
+			reasons.append("Invalid non-integral 'capability_mask' value.")
+			return _build_result(RESULT_MISMATCH, reasons, {}, {})
+		cap_mask = int(cap_parsed["value"])
+		if not CapabilityCatalog.is_valid_mask(cap_mask):
+			reasons.append("Invalid capability_mask %d." % cap_mask)
+			return _build_result(RESULT_MISMATCH, reasons, {}, {})
+
 	var reported_summary: Dictionary = {
+		"level_id": level_id,
+		"capability_mask": cap_mask,
 		"status": reported_status,
 		"score": reported_score,
 		"tick": reported_tick,
@@ -84,9 +98,13 @@ static func verify_run(report: Dictionary) -> Dictionary:
 		if script_src.strip_edges().is_empty():
 			reasons.append("Autopilot verification requires a non-empty 'script'.")
 			return _build_result(RESULT_MISMATCH, reasons, reported_summary, {})
-		var start_res: Dictionary = runner.start(level_id, run_seed, script_src)
+		var start_res: Dictionary = runner.start(level_id, run_seed, script_src, cap_mask)
 		if not start_res["ok"]:
-			reasons.append("Autopilot script failed to compile during verification.")
+			var compile_errs: Array = start_res.get("errors", [])
+			if not compile_errs.is_empty():
+				reasons.append("Autopilot script rejected under capability_mask %d: %s" % [cap_mask, str(compile_errs[0].get("message", "compile error"))])
+			else:
+				reasons.append("Autopilot script failed to compile during verification.")
 			return _build_result(RESULT_MISMATCH, reasons, reported_summary, {})
 		var max_steps: int = int(runner.level.get("max_ticks", LevelDefinitions.MAX_TICKS)) + 1
 		for _i in range(max_steps):
@@ -99,7 +117,7 @@ static func verify_run(report: Dictionary) -> Dictionary:
 			reasons.append("Manual verification requires an 'input_log' array.")
 			return _build_result(RESULT_MISMATCH, reasons, reported_summary, {})
 		var input_log: Array = raw_log
-		var start_res: Dictionary = runner.start(level_id, run_seed, "")
+		var start_res: Dictionary = runner.start(level_id, run_seed, "", cap_mask)
 		if not start_res["ok"]:
 			reasons.append("Failed to initialize manual verification simulation.")
 			return _build_result(RESULT_MISMATCH, reasons, reported_summary, {})
@@ -118,6 +136,11 @@ static func verify_run(report: Dictionary) -> Dictionary:
 
 	var replayed: Dictionary = runner.get_summary()
 	var replayed_summary: Dictionary = {
+		"level_id": str(replayed["level_id"]),
+		"level_difficulty": str(replayed.get("level_difficulty", "")),
+		"level_number": int(replayed.get("level_number", 0)),
+		"capability_mask": int(replayed.get("capability_mask", cap_mask)),
+		"vm_tier": int(replayed.get("vm_tier", 3)),
 		"status": str(replayed["status"]),
 		"score": int(replayed["score"]),
 		"tick": int(replayed["tick"]),
@@ -125,10 +148,14 @@ static func verify_run(report: Dictionary) -> Dictionary:
 		"initial_fuel": float(replayed["initial_fuel"]),
 		"fuel_remaining": float(replayed["fuel_remaining"]),
 		"hull_damage": float(replayed["hull_damage"]),
+		"avg_gas_per_tick": float(replayed.get("avg_gas_per_tick", 0.0)),
+		"script_instructions": int(replayed.get("script_instructions", 0)),
 	}
 
 	if int(replayed["seed"]) != run_seed:
 		reasons.append("Seed mismatch: reported %d, replayed %d." % [run_seed, int(replayed["seed"])])
+	if int(replayed_summary["capability_mask"]) != cap_mask:
+		reasons.append("Capability mask mismatch: reported %d, replayed %d." % [cap_mask, int(replayed_summary["capability_mask"])])
 	if replayed_summary["status"] == Scoring.STATUS_RUNNING:
 		reasons.append("Replayed simulation did not reach a terminal status (still RUNNING).")
 	if manual_log_size >= 0 and manual_log_size != int(replayed["command_count"]):

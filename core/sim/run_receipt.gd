@@ -1,6 +1,7 @@
 extends RefCounted
 
 const LevelDefinitions = preload("res://core/sim/level_definitions.gd")
+const CapabilityCatalog = preload("res://core/progression/capability_catalog.gd")
 
 const RECEIPT_VERSION: String = "DR1"
 const FIXED_HZ: float = 60.0
@@ -10,8 +11,11 @@ const MAX_SEED: int = 999999
 
 static func format_receipt(summary: Dictionary, verification: Dictionary = {}) -> String:
 	var level_id: String = str(summary.get("level_id", ""))
+	var level_tier: String = str(summary.get("level_difficulty", ""))
 	var seed_val: int = int(summary.get("seed", 0))
 	var mode: String = str(summary.get("mode", "autopilot"))
+	var cap_mask: int = int(summary.get("capability_mask", CapabilityCatalog.ALL_MASK))
+	var cap_ids: Array[String] = CapabilityCatalog.decode_mask(cap_mask)
 	var status: String = str(summary.get("display_status", summary.get("status", "UNKNOWN")))
 	var ticks: int = int(summary.get("tick", 0))
 	var elapsed_sec: float = float(ticks) / FIXED_HZ
@@ -27,8 +31,13 @@ static func format_receipt(summary: Dictionary, verification: Dictionary = {}) -
 	var lines: PackedStringArray = PackedStringArray([
 		"DEAD RECKONING RUN RECEIPT [%s]" % RECEIPT_VERSION,
 		"level_id: %s" % level_id,
+	])
+	if not level_tier.is_empty():
+		lines.append("level_tier: %s" % level_tier)
+	lines.append_array(PackedStringArray([
 		"seed: %d" % seed_val,
 		"mode: %s" % mode,
+		"capability_mask: %d (%s)" % [cap_mask, ", ".join(cap_ids)],
 		"status: %s" % status,
 		"ticks: %d (%.2fs)" % [ticks, elapsed_sec],
 		"fuel: %.2f / %.2f" % [fuel_rem, init_fuel],
@@ -36,7 +45,7 @@ static func format_receipt(summary: Dictionary, verification: Dictionary = {}) -
 		"score: %d / 1000" % score,
 		"verification: %s" % verdict,
 		"run_hash: %s" % run_hash,
-	])
+	]))
 	return "\n".join(lines)
 
 
@@ -105,6 +114,7 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 	var parsed_seed_str: String = ""
 	var parsed_mode: String = ""
 	var parsed_hash: String = ""
+	var parsed_cap_mask_str: String = ""
 	var saw_receipt_field: bool = false
 
 	var normalized: String = trimmed.replace("\r\n", "\n").replace("\r", "\n")
@@ -131,6 +141,9 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 						"run_hash", "hash":
 							parsed_hash = tv
 							saw_receipt_field = true
+						"capability_mask":
+							parsed_cap_mask_str = tv
+							saw_receipt_field = true
 			continue
 		var kv: Dictionary = _split_key_value(line)
 		if not kv.is_empty():
@@ -149,6 +162,9 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 				"run_hash", "hash":
 					parsed_hash = v
 					saw_receipt_field = true
+				"capability_mask":
+					parsed_cap_mask_str = v.split(" ", false)[0] if not v.is_empty() else ""
+					saw_receipt_field = true
 
 	if saw_receipt_field:
 		var canonical: String = LevelDefinitions.resolve_level_id(parsed_level if not parsed_level.is_empty() else fallback_level_id)
@@ -159,11 +175,19 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 			return seed_res
 		if not parsed_mode.is_empty() and parsed_mode != "manual" and parsed_mode != "autopilot":
 			return {"ok": false, "error": "Unsupported mode '%s' in receipt." % parsed_mode}
+		var parsed_cap_mask: int = CapabilityCatalog.ALL_MASK
+		if not parsed_cap_mask_str.is_empty():
+			if not _is_non_negative_int(parsed_cap_mask_str) or parsed_cap_mask_str.length() > 7:
+				return {"ok": false, "error": "Invalid capability_mask '%s' in receipt." % parsed_cap_mask_str}
+			parsed_cap_mask = int(parsed_cap_mask_str)
+			if not CapabilityCatalog.is_valid_mask(parsed_cap_mask):
+				return {"ok": false, "error": "Out-of-range capability_mask %d in receipt." % parsed_cap_mask}
 		return {
 			"ok": true,
 			"level_id": canonical,
 			"seed": int(seed_res["value"]),
 			"mode": parsed_mode,
+			"capability_mask": parsed_cap_mask,
 			"run_hash": parsed_hash,
 			"source_kind": "receipt",
 		}

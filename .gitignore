@@ -11,6 +11,7 @@ readme_prompt.txt
 .env
 # Local planning & spec docs (keep local-only if not desired in Git)
 docs/
+levels/
 dead_reckoning_spec_*.md
 plan.md
 audit_findings.md

@@ -3,6 +3,13 @@ extends SceneTree
 const TestVm = preload("res://tests/tier1/test_vm.gd")
 const TestSim = preload("res://tests/tier1/test_sim.gd")
 const TestUi = preload("res://tests/tier1/test_ui.gd")
+const TestSaveV2 = preload("res://tests/tier1/test_save_v2.gd")
+const TestCapabilityGating = preload("res://tests/tier1/test_capability_gating.gd")
+const TestProgressionEconomy = preload("res://tests/tier1/test_progression_economy.gd")
+const TestCampaignV2Hazards = preload("res://tests/tier1/test_campaign_v2_hazards.gd")
+const TestReplayGhost = preload("res://tests/tier1/test_replay_ghost.gd")
+const TestSupabaseLeaderboard = preload("res://tests/tier1/test_supabase_leaderboard.gd")
+const TestV2LiveWiring = preload("res://tests/tier1/test_v2_live_wiring.gd")
 
 var _failures: Array[String] = []
 var _ran: bool = false
@@ -48,6 +55,48 @@ func _run_all() -> void:
 	for err in ui_res["failures"]:
 		_failures.append("[UI] " + str(err))
 
+	var save_v2_suite = TestSaveV2.new()
+	var save_v2_res: Dictionary = save_v2_suite.run_all()
+	print("[TIER1] Save v2 suite executed %d test(s)." % int(save_v2_res["tests_run"]))
+	for err in save_v2_res["failures"]:
+		_failures.append("[SAVE_V2] " + str(err))
+
+	var cap_gate_suite = TestCapabilityGating.new()
+	var cap_gate_res: Dictionary = cap_gate_suite.run_all()
+	print("[TIER1] Capability gating suite executed %d test(s)." % int(cap_gate_res["tests_run"]))
+	for err in cap_gate_res["failures"]:
+		_failures.append("[CAP_GATE] " + str(err))
+
+	var econ_suite = TestProgressionEconomy.new()
+	var econ_res: Dictionary = econ_suite.run_all()
+	print("[TIER1] Progression economy suite executed %d test(s)." % int(econ_res["tests_run"]))
+	for err in econ_res["failures"]:
+		_failures.append("[ECON] " + str(err))
+
+	var v2_lvl_suite = TestCampaignV2Hazards.new()
+	var v2_lvl_res: Dictionary = v2_lvl_suite.run_all()
+	print("[TIER1] v2 campaign & hazards suite executed %d test(s)." % int(v2_lvl_res["tests_run"]))
+	for err in v2_lvl_res["failures"]:
+		_failures.append("[V2_LVL] " + str(err))
+
+	var ghost_suite = TestReplayGhost.new()
+	var ghost_res: Dictionary = ghost_suite.run_all(root)
+	print("[TIER1] Replay ghost suite executed %d test(s)." % int(ghost_res["tests_run"]))
+	for err in ghost_res["failures"]:
+		_failures.append("[GHOST] " + str(err))
+
+	var supa_suite = TestSupabaseLeaderboard.new()
+	var supa_res: Dictionary = supa_suite.run_all()
+	print("[TIER1] Supabase leaderboard suite executed %d test(s)." % int(supa_res["tests_run"]))
+	for err in supa_res["failures"]:
+		_failures.append("[SUPA] " + str(err))
+
+	var v2_live_suite = TestV2LiveWiring.new()
+	var v2_live_res: Dictionary = v2_live_suite.run_all(root)
+	print("[TIER1] v2 live wiring suite executed %d test(s)." % int(v2_live_res["tests_run"]))
+	for err in v2_live_res["failures"]:
+		_failures.append("[V2_LIVE] " + str(err))
+
 
 func _assert_eq(actual: Variant, expected: Variant, label: String) -> void:
 	if actual != expected:
@@ -83,6 +132,7 @@ func _test_input_actions() -> void:
 	# Arrange
 	var expected_actions: Dictionary = {
 		"thrust_up": [KEY_W, KEY_UP],
+		"thrust_down": [KEY_S, KEY_DOWN],
 		"thrust_left": [KEY_A, KEY_LEFT],
 		"thrust_right": [KEY_D, KEY_RIGHT],
 		"rot_ccw": [KEY_Q],

@@ -7,6 +7,7 @@ const SimState = preload("res://core/sim/simulation_state.gd")
 @onready var _ray_left: RayCast2D = $SensorRig/RayClearanceLeft
 @onready var _ray_right: RayCast2D = $SensorRig/RayClearanceRight
 @onready var _plume_up: Polygon2D = $Visuals/PlumeUp
+@onready var _plume_down: Polygon2D = $Visuals/PlumeDown
 @onready var _plume_left: Polygon2D = $Visuals/PlumeLeft
 @onready var _plume_right: Polygon2D = $Visuals/PlumeRight
 @onready var _plume_cw: Polygon2D = $Visuals/PlumeCw
@@ -106,6 +107,7 @@ func sync_visual_state(
 
 func update_plumes(effective_cmd: Dictionary) -> void:
 	_update_plume(_plume_up, float(effective_cmd.get("up", 0.0)), true)
+	_update_plume(_plume_down, float(effective_cmd.get("down", 0.0)), true)
 	_update_plume(_plume_left, float(effective_cmd.get("left", 0.0)), false)
 	_update_plume(_plume_right, float(effective_cmd.get("right", 0.0)), false)
 	_update_plume(_plume_cw, float(effective_cmd.get("cw", 0.0)), false)
@@ -122,7 +124,7 @@ func freeze_lander() -> void:
 
 
 func _hide_all_plumes() -> void:
-	for p in [_plume_up, _plume_left, _plume_right, _plume_cw, _plume_ccw]:
+	for p in [_plume_up, _plume_down, _plume_left, _plume_right, _plume_cw, _plume_ccw]:
 		if p != null:
 			p.visible = false
 

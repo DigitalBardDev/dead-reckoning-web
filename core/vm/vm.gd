@@ -1,6 +1,7 @@
 extends RefCounted
 
 const Compiler = preload("res://core/vm/compiler.gd")
+const CapabilityCatalog = preload("res://core/progression/capability_catalog.gd")
 const Op = Compiler.OpCode
 const Builtin = Compiler.BuiltinId
 
@@ -36,19 +37,38 @@ var _debug_seq: int = 0
 var _fault_log: Array[Dictionary] = []
 var _fault_seq: int = 0
 var _last_fault: Variant = null
+var _capability_mask: int = CapabilityCatalog.ALL_MASK
+var _vm_tier: int = 3
+var _active_gas_limit: int = MAX_OPS_PER_TICK
+var _allowed_telemetry_slot: PackedByteArray = PackedByteArray()
+var _allowed_builtin_id: PackedByteArray = PackedByteArray()
+var _total_ops_used: int = 0
+var _ticks_executed: int = 0
 
 
-func load_source(source: String) -> Dictionary:
-	var compiled: Dictionary = Compiler.compile(source)
+func load_source(source: String, capability_mask: int = CapabilityCatalog.ALL_MASK) -> Dictionary:
+	var compiled: Dictionary = Compiler.compile(source, capability_mask)
 	if not compiled["ok"]:
 		_loaded = false
 		return compiled
-	load_bytecode(compiled["bytecode"])
+	if not load_bytecode(compiled["bytecode"], capability_mask):
+		return {
+			"ok": false,
+			"errors": [{"line": 1, "message": "Failed to load compiled bytecode for capability_mask %d." % capability_mask}],
+			"bytecode": null,
+		}
 	return compiled
 
 
-func load_bytecode(bytecode: Dictionary) -> bool:
+func load_bytecode(bytecode: Dictionary, expected_capability_mask: int = -1) -> bool:
 	if not bytecode.has("ops") or not bytecode.has("functions") or not bytecode.has("on_tick_func_id"):
+		_loaded = false
+		return false
+	var mask: int = int(bytecode.get("capability_mask", CapabilityCatalog.ALL_MASK))
+	if not CapabilityCatalog.is_valid_mask(mask):
+		_loaded = false
+		return false
+	if expected_capability_mask >= 0 and mask != expected_capability_mask:
 		_loaded = false
 		return false
 	_bytecode = bytecode
@@ -65,9 +85,34 @@ func load_bytecode(bytecode: Dictionary) -> bool:
 	var on_tick_desc: Dictionary = _functions[int(bytecode["on_tick_func_id"])]
 	_on_tick_entry_ip = int(on_tick_desc["entry_ip"])
 	_on_tick_local_count = int(on_tick_desc["local_count"])
+	_capability_mask = mask
+	var limits: Dictionary = CapabilityCatalog.get_vm_limits_for_mask(_capability_mask)
+	_vm_tier = int(limits["vm_tier"])
+	_active_gas_limit = mini(MAX_OPS_PER_TICK, int(limits["gas_limit"]))
+	_rebuild_capability_tables()
 	_loaded = true
 	reset()
 	return true
+
+
+func _rebuild_capability_tables() -> void:
+	var allowed_tel_set: Dictionary = {}
+	for tname in CapabilityCatalog.get_allowed_telemetry_for_mask(_capability_mask):
+		allowed_tel_set[tname] = true
+	_allowed_telemetry_slot.resize(_telemetry_names.size())
+	for i in range(_telemetry_names.size()):
+		_allowed_telemetry_slot[i] = 1 if allowed_tel_set.has(_telemetry_names[i]) else 0
+
+	var allowed_math_set: Dictionary = {}
+	for mname in CapabilityCatalog.get_allowed_math_builtins_for_mask(_capability_mask):
+		allowed_math_set[mname] = true
+	_allowed_builtin_id.resize(Compiler.MATH_BUILTINS.size() + 2)
+	for i in range(_allowed_builtin_id.size()):
+		_allowed_builtin_id[i] = 0
+	for mname in Compiler.MATH_BUILTINS.keys():
+		var bid: int = int(Compiler.MATH_BUILTINS[mname]["id"])
+		if bid >= 0 and bid < _allowed_builtin_id.size() and allowed_math_set.has(mname):
+			_allowed_builtin_id[bid] = 1
 
 
 func reset() -> void:
@@ -84,10 +129,34 @@ func reset() -> void:
 	_fault_log.clear()
 	_fault_seq = 0
 	_last_fault = null
+	_total_ops_used = 0
+	_ticks_executed = 0
 
 
 func is_loaded() -> bool:
 	return _loaded
+
+
+func get_capability_mask() -> int:
+	return _capability_mask
+
+
+func get_gas_limit() -> int:
+	return _active_gas_limit
+
+
+func get_vm_tier() -> int:
+	return _vm_tier
+
+
+func get_instruction_count() -> int:
+	return _ops.size()
+
+
+func get_avg_gas_per_tick() -> float:
+	if _ticks_executed <= 0:
+		return 0.0
+	return float(_total_ops_used) / float(_ticks_executed)
 
 
 func get_persistent_vars() -> Dictionary:
@@ -147,7 +216,7 @@ func execute_tick(telemetry: Dictionary = {}, tick: int = -1) -> Dictionary:
 	if not _initialized:
 		if _init_entry_ip >= 0:
 			var staged_init_globals: Array = _globals.duplicate()
-			var dummy_thrust: PackedFloat64Array = PackedFloat64Array([0.0, 0.0, 0.0, 0.0, 0.0])
+			var dummy_thrust: PackedFloat64Array = PackedFloat64Array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 			var init_res: Dictionary = _run_chunk(
 				_init_entry_ip,
 				[],
@@ -158,6 +227,8 @@ func execute_tick(telemetry: Dictionary = {}, tick: int = -1) -> Dictionary:
 				ops_state
 			)
 			if not init_res["ok"]:
+				_total_ops_used += int(ops_state["ops_used"])
+				_ticks_executed += 1
 				_record_fault(init_res["fault"])
 				_last_thrust = _zero_thrust()
 				return {
@@ -171,7 +242,7 @@ func execute_tick(telemetry: Dictionary = {}, tick: int = -1) -> Dictionary:
 
 	# Phase B: Execute on_tick() with atomic staging for persistent vars and thrust.
 	var staged_globals: Array = _globals.duplicate()
-	var staged_thrust: PackedFloat64Array = PackedFloat64Array([0.0, 0.0, 0.0, 0.0, 0.0])
+	var staged_thrust: PackedFloat64Array = PackedFloat64Array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 
 	var initial_locals: Array = []
 	initial_locals.resize(_on_tick_local_count)
@@ -195,6 +266,8 @@ func execute_tick(telemetry: Dictionary = {}, tick: int = -1) -> Dictionary:
 
 	if not tick_res["ok"]:
 		# Atomic rollback: discard staged_globals and zero all thrusters for this tick.
+		_total_ops_used += int(ops_state["ops_used"])
+		_ticks_executed += 1
 		_record_fault(tick_res["fault"])
 		_last_thrust = _zero_thrust()
 		return {
@@ -205,9 +278,12 @@ func execute_tick(telemetry: Dictionary = {}, tick: int = -1) -> Dictionary:
 		}
 
 	# Commit staged persistent variables and clamped thruster commands.
+	_total_ops_used += int(ops_state["ops_used"])
+	_ticks_executed += 1
 	_globals = staged_globals
 	_last_thrust = {
 		"up": staged_thrust[0],
+		"down": staged_thrust[5],
 		"left": staged_thrust[1],
 		"right": staged_thrust[2],
 		"cw": staged_thrust[3],
@@ -261,13 +337,13 @@ func _run_chunk(
 
 	while ip >= 0 and ip < ops_len:
 		ops_used += 1
-		if ops_used > MAX_OPS_PER_TICK:
+		if ops_used > _active_gas_limit:
 			ops_state["ops_used"] = ops_used
 			return _make_fault_result(
 				current_tick,
 				lines[ip],
 				"GAS_LIMIT",
-				"Execution exceeded per-tick gas limit of %d ops." % MAX_OPS_PER_TICK
+				"Execution exceeded per-tick gas limit of %d ops (VM Tier %d)." % [_active_gas_limit, _vm_tier]
 			)
 
 		var op: int = ops[ip]
@@ -301,6 +377,16 @@ func _run_chunk(
 				cur_locals[a] = stack.pop_back()
 
 			Op.LOAD_TELEMETRY:
+				if a < 0 or a >= _allowed_telemetry_slot.size() or _allowed_telemetry_slot[a] == 0:
+					ops_state["ops_used"] = ops_used
+					var locked_name: String = _telemetry_names[a] if (a >= 0 and a < _telemetry_names.size()) else str(a)
+					var req_cap: String = CapabilityCatalog.get_required_capability_for_telemetry(locked_name)
+					return _make_fault_result(
+						current_tick,
+						lines[cur_ip],
+						"CAPABILITY_LOCKED",
+						"Locked sensor '%s': requires capability '%s'." % [locked_name, req_cap]
+					)
 				if stack.size() >= MAX_VALUE_STACK:
 					ops_state["ops_used"] = ops_used
 					return _make_fault_result(current_tick, lines[cur_ip], "STACK_OVERFLOW", "Operand stack overflow.")
@@ -458,6 +544,14 @@ func _run_chunk(
 				ip = return_ip
 
 			Op.CALL_BUILTIN:
+				if a < 0 or a >= _allowed_builtin_id.size() or _allowed_builtin_id[a] == 0:
+					ops_state["ops_used"] = ops_used
+					return _make_fault_result(
+						current_tick,
+						lines[cur_ip],
+						"CAPABILITY_LOCKED",
+						"Locked math builtin (id=%d): requires capability '%s'." % [a, CapabilityCatalog.CAP_VM_TIER_3_MATH]
+					)
 				var b: int = arg_b[cur_ip]
 				var args: PackedFloat64Array = PackedFloat64Array()
 				args.resize(b)
@@ -475,22 +569,29 @@ func _run_chunk(
 				stack.append(math_res)
 
 			Op.SET_THRUST:
+				var arg_count: int = arg_b[cur_ip]
+				var raw_down: Variant = 0.0
+				if arg_count == 6:
+					raw_down = stack.pop_back()
 				var raw_ccw: Variant = stack.pop_back()
 				var raw_cw: Variant = stack.pop_back()
 				var raw_right: Variant = stack.pop_back()
 				var raw_left: Variant = stack.pop_back()
 				var raw_up: Variant = stack.pop_back()
-				var vals: Array = [raw_up, raw_left, raw_right, raw_cw, raw_ccw]
-				for idx in range(5):
+				var vals: Array = [raw_up, raw_left, raw_right, raw_cw, raw_ccw, raw_down]
+				var check_count: int = 6 if arg_count == 6 else 5
+				for idx in range(check_count):
 					var v: Variant = vals[idx]
 					if typeof(v) != TYPE_FLOAT:
 						ops_state["ops_used"] = ops_used
-						return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "'set_thrust' requires 5 float arguments.")
+						return _make_fault_result(current_tick, lines[cur_ip], "TYPE_ERROR", "'set_thrust' requires float arguments.")
 					var fv: float = v
 					if is_nan(fv) or is_inf(fv):
 						ops_state["ops_used"] = ops_used
 						return _make_fault_result(current_tick, lines[cur_ip], "NAN_INF", "'set_thrust' received NaN or Inf.")
 					staged_thrust[idx] = clampf(fv, 0.0, 1.0)
+				if arg_count != 6:
+					staged_thrust[5] = 0.0
 				stack.append(0.0)
 
 			Op.DEBUG:
@@ -583,4 +684,4 @@ static func _make_fault_result(tick: int, line: int, code: String, message: Stri
 
 
 static func _zero_thrust() -> Dictionary:
-	return {"up": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0}
+	return {"up": 0.0, "down": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0}

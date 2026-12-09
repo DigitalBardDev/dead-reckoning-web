@@ -2,6 +2,7 @@ extends RefCounted
 
 const Lexer = preload("res://core/vm/lexer.gd")
 const Parser = preload("res://core/vm/parser.gd")
+const CapabilityCatalog = preload("res://core/progression/capability_catalog.gd")
 
 const MAX_SOURCE_BYTES: int = 16384
 const MAX_PERSISTENT_VARS: int = 64
@@ -45,6 +46,7 @@ const TELEMETRY_NAMES: PackedStringArray = [
 	"vgate_width",
 	"mass",
 	"max_thrust_up",
+	"max_thrust_down",
 	"max_thrust_lat",
 	"max_ang_accel",
 	"safe_vx",
@@ -52,6 +54,24 @@ const TELEMETRY_NAMES: PackedStringArray = [
 	"safe_angle",
 	"dt",
 	"tick",
+	"grav_x",
+	"grav_y",
+	"door_open",
+	"door_ticks_to_toggle",
+	"door_dist",
+	"door_phase",
+	"door_period",
+	"door_switch_dx",
+	"door_switch_dy",
+	"pad_nx",
+	"pad_ny",
+	"pad_angle",
+	"threat_dist",
+	"threat_dx",
+	"threat_dy",
+	"threat_vx",
+	"threat_vy",
+	"threat_tti",
 ]
 
 enum BuiltinId {
@@ -144,9 +164,25 @@ var _scopes: Array[Dictionary] = []
 var _next_local_slot: int = 0
 var _max_local_slot: int = 0
 var _instruction_limit_hit: bool = false
+var _capability_mask: int = CapabilityCatalog.ALL_MASK
+var _vm_tier: int = 3
+var _gas_limit: int = CapabilityCatalog.VM_TIER_3_GAS
+var _max_instructions: int = MAX_INSTRUCTIONS
+var _allowed_telemetry: Dictionary = {}
+var _allowed_math: Dictionary = {}
 
 
-static func compile(source: String) -> Dictionary:
+static func compile(source: String, capability_mask: int = CapabilityCatalog.ALL_MASK) -> Dictionary:
+	if not CapabilityCatalog.is_valid_mask(capability_mask):
+		return {
+			"ok": false,
+			"errors": [{
+				"line": 1,
+				"message": "Invalid capability_mask %d." % capability_mask,
+			}],
+			"bytecode": null,
+		}
+
 	var byte_size: int = source.to_utf8_buffer().size()
 	if byte_size > MAX_SOURCE_BYTES:
 		return {
@@ -175,11 +211,11 @@ static func compile(source: String) -> Dictionary:
 		}
 
 	var compiler := new()
-	return compiler._compile_program(parse_res["ast"])
+	return compiler._compile_program(parse_res["ast"], capability_mask)
 
 
-func _compile_program(ast: Dictionary) -> Dictionary:
-	_reset_state()
+func _compile_program(ast: Dictionary, capability_mask: int = CapabilityCatalog.ALL_MASK) -> Dictionary:
+	_reset_state(capability_mask)
 
 	var global_decls: Array = ast["globals"]
 	var fn_decls: Array = ast["functions"]
@@ -304,6 +340,10 @@ func _compile_program(ast: Dictionary) -> Dictionary:
 		"functions": _functions,
 		"init_entry_ip": init_entry_ip,
 		"on_tick_func_id": on_tick_func_id,
+		"capability_mask": _capability_mask,
+		"vm_tier": _vm_tier,
+		"gas_limit": _gas_limit,
+		"max_instructions": _max_instructions,
 	}
 	return {
 		"ok": true,
@@ -312,7 +352,7 @@ func _compile_program(ast: Dictionary) -> Dictionary:
 	}
 
 
-func _reset_state() -> void:
+func _reset_state(capability_mask: int = CapabilityCatalog.ALL_MASK) -> void:
 	_errors = []
 	_ops = PackedInt32Array()
 	_arg_a = PackedInt32Array()
@@ -335,6 +375,17 @@ func _reset_state() -> void:
 	_next_local_slot = 0
 	_max_local_slot = 0
 	_instruction_limit_hit = false
+	_capability_mask = capability_mask
+	var limits: Dictionary = CapabilityCatalog.get_vm_limits_for_mask(_capability_mask)
+	_vm_tier = int(limits["vm_tier"])
+	_gas_limit = int(limits["gas_limit"])
+	_max_instructions = mini(MAX_INSTRUCTIONS, int(limits["max_instructions"]))
+	_allowed_telemetry = {}
+	for tel_name in CapabilityCatalog.get_allowed_telemetry_for_mask(_capability_mask):
+		_allowed_telemetry[tel_name] = true
+	_allowed_math = {}
+	for fn_name in CapabilityCatalog.get_allowed_math_builtins_for_mask(_capability_mask):
+		_allowed_math[fn_name] = true
 
 
 func _is_reserved_identifier(name: String) -> bool:
@@ -467,6 +518,10 @@ func _compile_expr(expr: Dictionary) -> void:
 					return
 				_emit(OpCode.LOAD_GLOBAL, _global_slots[name], 0, line)
 			elif _telemetry_slots.has(name):
+				if not _allowed_telemetry.has(name):
+					var req_cap: String = CapabilityCatalog.get_required_capability_for_telemetry(name)
+					_add_error(line, "Locked sensor '%s': requires capability '%s'." % [name, req_cap])
+					return
 				_emit(OpCode.LOAD_TELEMETRY, _telemetry_slots[name], 0, line)
 			else:
 				_add_error(line, "Undefined identifier '%s'." % name)
@@ -541,12 +596,12 @@ func _compile_call(expr: Dictionary) -> void:
 		if _in_init_phase:
 			_add_error(line, "'set_thrust' cannot be called in a top-level variable initializer.")
 			return
-		if args.size() != 5:
-			_add_error(line, "'set_thrust' expects exactly 5 arguments (got %d)." % args.size())
+		if args.size() != 5 and args.size() != 6:
+			_add_error(line, "'set_thrust' expects 5 or 6 arguments (got %d)." % args.size())
 			return
 		for arg in args:
 			_compile_expr(arg)
-		_emit(OpCode.SET_THRUST, 0, 5, line)
+		_emit(OpCode.SET_THRUST, 0, args.size(), line)
 		return
 
 	if callee == "debug":
@@ -563,6 +618,10 @@ func _compile_call(expr: Dictionary) -> void:
 		return
 
 	if MATH_BUILTINS.has(callee):
+		if not _allowed_math.has(callee):
+			var req_cap: String = CapabilityCatalog.get_required_capability_for_builtin(callee)
+			_add_error(line, "Locked math function '%s': requires capability '%s'." % [callee, req_cap])
+			return
 		var info: Dictionary = MATH_BUILTINS[callee]
 		var expected_arity: int = info["arity"]
 		if args.size() != expected_arity:
@@ -626,10 +685,10 @@ func _add_string(value: String) -> int:
 
 
 func _emit(op: int, a: int, b: int, line: int) -> int:
-	if _ops.size() >= MAX_INSTRUCTIONS:
+	if _ops.size() >= _max_instructions:
 		if not _instruction_limit_hit:
 			_instruction_limit_hit = true
-			_add_error(line, "Bytecode exceeds maximum limit of %d instructions." % MAX_INSTRUCTIONS)
+			_add_error(line, "Bytecode exceeds VM Tier %d limit of %d instructions." % [_vm_tier, _max_instructions])
 		return -1
 	var idx: int = _ops.size()
 	_ops.append(op)

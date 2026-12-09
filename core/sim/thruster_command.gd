@@ -1,6 +1,7 @@
 extends RefCounted
 
 const BURN_RATE_UP: float = 2.5
+const BURN_RATE_DOWN: float = 1.2
 const BURN_RATE_LEFT: float = 0.6
 const BURN_RATE_RIGHT: float = 0.6
 const BURN_RATE_CW: float = 0.3
@@ -11,6 +12,7 @@ const FINE_THRUST_SCALE: float = 0.25
 static func zero() -> Dictionary:
 	return {
 		"up": 0.0,
+		"down": 0.0,
 		"left": 0.0,
 		"right": 0.0,
 		"cw": 0.0,
@@ -18,9 +20,10 @@ static func zero() -> Dictionary:
 	}
 
 
-static func create(up: float, left: float, right: float, cw: float, ccw: float) -> Dictionary:
+static func create(up: float, left: float, right: float, cw: float, ccw: float, down: float = 0.0) -> Dictionary:
 	return {
 		"up": _sanitize_throttle(up),
+		"down": _sanitize_throttle(down),
 		"left": _sanitize_throttle(left),
 		"right": _sanitize_throttle(right),
 		"cw": _sanitize_throttle(cw),
@@ -34,7 +37,8 @@ static func from_dict(raw: Dictionary) -> Dictionary:
 		float(raw.get("left", 0.0)),
 		float(raw.get("right", 0.0)),
 		float(raw.get("cw", 0.0)),
-		float(raw.get("ccw", 0.0))
+		float(raw.get("ccw", 0.0)),
+		float(raw.get("down", 0.0))
 	)
 
 
@@ -44,11 +48,13 @@ static func from_manual_inputs(
 	right_pressed: bool,
 	cw_pressed: bool,
 	ccw_pressed: bool,
-	fine_pressed: bool
+	fine_pressed: bool,
+	down_pressed: bool = false
 ) -> Dictionary:
 	var scale: float = FINE_THRUST_SCALE if fine_pressed else 1.0
 	return {
 		"up": scale if up_pressed else 0.0,
+		"down": scale if down_pressed else 0.0,
 		"left": scale if left_pressed else 0.0,
 		"right": scale if right_pressed else 0.0,
 		"cw": scale if cw_pressed else 0.0,
@@ -65,6 +71,8 @@ static func compute_burn_needed(cmd: Dictionary, dt: float) -> float:
 		+ clean["cw"] * BURN_RATE_CW
 		+ clean["ccw"] * BURN_RATE_CCW
 	)
+	if clean["down"] > 0.0:
+		rate += clean["down"] * BURN_RATE_DOWN
 	return maxf(0.0, rate * maxf(0.0, dt))
 
 
@@ -101,6 +109,7 @@ static func apply_fuel_burn(cmd: Dictionary, current_fuel: float, dt: float) -> 
 	var ratio: float = fuel / burn_needed
 	var scaled: Dictionary = {
 		"up": clean["up"] * ratio,
+		"down": clean["down"] * ratio,
 		"left": clean["left"] * ratio,
 		"right": clean["right"] * ratio,
 		"cw": clean["cw"] * ratio,
@@ -139,6 +148,7 @@ class Recorder extends RefCounted:
 		input_log.append({
 			"tick": tick,
 			"up": clean["up"],
+			"down": clean["down"],
 			"left": clean["left"],
 			"right": clean["right"],
 			"cw": clean["cw"],
@@ -147,7 +157,7 @@ class Recorder extends RefCounted:
 
 	func get_command_at(tick: int) -> Dictionary:
 		if tick < 0 or tick >= input_log.size():
-			return {"up": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0}
+			return {"up": 0.0, "down": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0}
 		return _clean_cmd(input_log[tick])
 
 	func export_replay() -> Dictionary:
@@ -161,7 +171,7 @@ class Recorder extends RefCounted:
 
 	static func _clean_cmd(raw: Dictionary) -> Dictionary:
 		var out: Dictionary = {}
-		for key in ["up", "left", "right", "cw", "ccw"]:
+		for key in ["up", "down", "left", "right", "cw", "ccw"]:
 			var v: float = float(raw.get(key, 0.0))
 			out[key] = 0.0 if (is_nan(v) or is_inf(v)) else clampf(v, 0.0, 1.0)
 		return out

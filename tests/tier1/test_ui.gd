@@ -130,10 +130,13 @@ func _test_level_3_starter_clears_both_gate_and_spire_verified() -> void:
 
 func _test_camera_full_level_framing_editor_open_and_closed(tree_root: Window) -> void:
 	# Arrange
+	var tmp_save: String = "user://test_tier1_cam_framing_save_v2.json"
+	_remove_user_file(tmp_save)
 	var ui: Control = MainUiScene.instantiate()
 	_assert_true(ui != null, "MainUi must instantiate for camera framing test")
 	if ui == null:
 		return
+	ui.set_save_v2_path(tmp_save)
 	if tree_root != null:
 		tree_root.add_child(ui)
 
@@ -188,6 +191,7 @@ func _test_camera_full_level_framing_editor_open_and_closed(tree_root: Window) -
 	if tree_root != null:
 		tree_root.remove_child(ui)
 	ui.free()
+	_remove_user_file(tmp_save)
 
 
 func _test_offscreen_pad_arrow_visibility_and_clamping() -> void:
@@ -243,13 +247,14 @@ func _test_gravity_indicator_and_wind_hud_formatting(tree_root: Window) -> void:
 	# Act 2: Mount MainUi and verify live HUD shows level gravity magnitude + direction immediately on load/switch
 	var tmp_pb: String = "user://test_tier1_grav_hud_pb.json"
 	_remove_user_file(tmp_pb)
+	_remove_user_file(tmp_pb + ".save_v2.json")
 	var ui: Control = MainUiScene.instantiate()
 	_assert_true(ui != null, "MainUi must instantiate for gravity HUD check")
 	if ui == null:
 		return
+	ui.set_personal_bests_path(tmp_pb)
 	if tree_root != null:
 		tree_root.add_child(ui)
-	ui.set_personal_bests_path(tmp_pb)
 
 	_assert_true(ui.get_hud_text().contains("GRAV: ↓ 1.0g"), "Initial Level 1 HUD must show GRAV: ↓ 1.0g")
 	ui.load_receipt_or_seed_text("crosswind:2025")
@@ -261,19 +266,21 @@ func _test_gravity_indicator_and_wind_hud_formatting(tree_root: Window) -> void:
 		tree_root.remove_child(ui)
 	ui.free()
 	_remove_user_file(tmp_pb)
+	_remove_user_file(tmp_pb + ".save_v2.json")
 
 
 func _test_wind_field_grid_overlay_across_levels(tree_root: Window) -> void:
 	# Arrange: Mount MainUi and inspect WindFieldOverlay across calm, steady, and localized wind levels
 	var tmp_pb: String = "user://test_tier1_wind_overlay_pb.json"
 	_remove_user_file(tmp_pb)
+	_remove_user_file(tmp_pb + ".save_v2.json")
 	var ui: Control = MainUiScene.instantiate()
 	_assert_true(ui != null, "MainUi must instantiate for wind overlay check")
 	if ui == null:
 		return
+	ui.set_personal_bests_path(tmp_pb)
 	if tree_root != null:
 		tree_root.add_child(ui)
-	ui.set_personal_bests_path(tmp_pb)
 
 	var overlay: Node2D = ui.get_wind_field_overlay()
 	_assert_true(overlay != null, "MainUi must mount WindFieldOverlay inside viewport")
@@ -282,6 +289,7 @@ func _test_wind_field_grid_overlay_across_levels(tree_root: Window) -> void:
 			tree_root.remove_child(ui)
 		ui.free()
 		_remove_user_file(tmp_pb)
+		_remove_user_file(tmp_pb + ".save_v2.json")
 		return
 
 	_assert_true(overlay.z_index < 0, "WindFieldOverlay must draw behind terrain, pads, obstacles, and lander")
@@ -379,14 +387,18 @@ func _test_wind_field_grid_overlay_across_levels(tree_root: Window) -> void:
 		tree_root.remove_child(ui)
 	ui.free()
 	_remove_user_file(tmp_pb)
+	_remove_user_file(tmp_pb + ".save_v2.json")
 
 
 func _test_debug_terminal_preserves_early_flight_logs(tree_root: Window) -> void:
 	# Arrange: Script emits 1 debug() entry every tick for 200 ticks (exceeding the legacy 64-line cap)
+	var tmp_save: String = "user://test_tier1_dbg_logs_save_v2.json"
+	_remove_user_file(tmp_save)
 	var ui: Control = MainUiScene.instantiate()
 	_assert_true(ui != null, "MainUi must instantiate for debug log retention test")
 	if ui == null:
 		return
+	ui.set_save_v2_path(tmp_save)
 	if tree_root != null:
 		tree_root.add_child(ui)
 
@@ -399,6 +411,7 @@ fn on_tick() {
 """
 	var bridge = ui.get_web_bridge()
 	var ctrl: Node2D = ui.get_simulation_controller()
+	_assert_true(ui.load_receipt_or_seed_text("calibration:1001")["ok"], "Select calibration before loading debug retention script")
 	_assert_true(bridge.qa_load_script(debug_script)["ok"], "Debug retention script should compile")
 	_assert_true(bridge.qa_start_run("calibration", 1001, "autopilot")["ok"], "Debug retention run should start")
 
@@ -420,6 +433,7 @@ fn on_tick() {
 	if tree_root != null:
 		tree_root.remove_child(ui)
 	ui.free()
+	_remove_user_file(tmp_save)
 
 
 func _test_web_bridge_qa_contract_and_negative_paths() -> void:
@@ -633,6 +647,7 @@ func _test_main_ui_receipt_copy_inline_verify_load_and_pb(tree_root: Window) -> 
 	# Arrange: Mount MainUi with isolated PB file
 	var tmp_pb: String = "user://test_tier1_main_ui_pb.json"
 	_remove_user_file(tmp_pb)
+	_remove_user_file(tmp_pb + ".save_v2.json")
 
 	var ui: Control = MainUiScene.instantiate()
 	_assert_true(ui != null, "MainUi must instantiate for receipt and PB test")
@@ -644,6 +659,7 @@ func _test_main_ui_receipt_copy_inline_verify_load_and_pb(tree_root: Window) -> 
 
 	var bridge = ui.get_web_bridge()
 	var ctrl: Node2D = ui.get_simulation_controller()
+	_assert_true(ui.load_receipt_or_seed_text("calibration:1001")["ok"], "Select calibration before loading L1 starter")
 	_assert_true(bridge.qa_load_script(StarterTemplate.LEVEL_1_STARTER)["ok"], "L1 starter compiles")
 	_assert_true(bridge.qa_start_run("calibration", 1001, "autopilot")["ok"], "L1 run starts")
 
@@ -715,12 +731,14 @@ func _test_main_ui_receipt_copy_inline_verify_load_and_pb(tree_root: Window) -> 
 		tree_root.remove_child(ui)
 	ui.free()
 	_remove_user_file(tmp_pb)
+	_remove_user_file(tmp_pb + ".save_v2.json")
 
 
 func _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root: Window) -> void:
 	# Arrange & Act
 	var tmp_pb: String = "user://test_tier1_qa_bridge_pb.json"
 	_remove_user_file(tmp_pb)
+	_remove_user_file(tmp_pb + ".save_v2.json")
 	var ui: Control = MainUiScene.instantiate()
 	_assert_true(ui != null, "MainUi scene must instantiate")
 	if ui == null:
@@ -742,6 +760,7 @@ func _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root: Window) ->
 	_assert_true(not invalid_res["ok"], "QA load_script must reject invalid syntax")
 	_assert_true(invalid_res["errors"].size() >= 1, "QA load_script must report syntax error")
 
+	_assert_true(ui.load_receipt_or_seed_text("takeoff_obstacle:3037")["ok"], "Select takeoff_obstacle before loading L3 starter")
 	var valid_res: Dictionary = bridge.qa_load_script(StarterTemplate.LEVEL_3_STARTER)
 	_assert_true(valid_res["ok"], "QA load_script should accept Level 3 starter template")
 
@@ -778,3 +797,4 @@ func _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root: Window) ->
 		tree_root.remove_child(ui)
 	ui.free()
 	_remove_user_file(tmp_pb)
+	_remove_user_file(tmp_pb + ".save_v2.json")

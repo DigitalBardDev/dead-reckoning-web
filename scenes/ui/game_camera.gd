@@ -5,7 +5,8 @@ const OVERVIEW_MAX_ZOOM: float = 1.60
 const FLIGHT_BASE_ZOOM: float = 0.95
 const FLIGHT_MAX_ZOOM: float = 1.85
 const REFERENCE_VIEWPORT_WIDTH: float = 820.0
-const ZOOM_START_ALTITUDE: float = 200.0
+const ZOOM_START_DISTANCE: float = 260.0
+const PAD_APPROACH_OFFSET: float = 28.0
 const FOLLOW_LERP: float = 5.0
 
 var _target_pos: Vector2 = Vector2(0.0, -140.0)
@@ -125,9 +126,10 @@ func snap_to_targets(
 	lander_pos_godot: Vector2,
 	pad_pos_godot: Vector2,
 	altitude: float,
-	viewport_size: Vector2 = Vector2(REFERENCE_VIEWPORT_WIDTH, 600.0)
+	viewport_size: Vector2 = Vector2(REFERENCE_VIEWPORT_WIDTH, 600.0),
+	pad_normal_aero: Vector2 = Vector2(0.0, 1.0)
 ) -> void:
-	set_flight_targets(lander_pos_godot, pad_pos_godot, altitude, viewport_size)
+	set_flight_targets(lander_pos_godot, pad_pos_godot, altitude, viewport_size, pad_normal_aero)
 	global_position = _target_pos
 	zoom = Vector2(_target_zoom, _target_zoom)
 
@@ -136,27 +138,37 @@ func set_targets(
 	lander_pos_godot: Vector2,
 	pad_pos_godot: Vector2,
 	altitude: float,
-	viewport_size: Vector2 = Vector2(REFERENCE_VIEWPORT_WIDTH, 600.0)
+	viewport_size: Vector2 = Vector2(REFERENCE_VIEWPORT_WIDTH, 600.0),
+	pad_normal_aero: Vector2 = Vector2(0.0, 1.0)
 ) -> void:
-	set_flight_targets(lander_pos_godot, pad_pos_godot, altitude, viewport_size)
+	set_flight_targets(lander_pos_godot, pad_pos_godot, altitude, viewport_size, pad_normal_aero)
 
 
 func set_flight_targets(
 	lander_pos_godot: Vector2,
 	pad_pos_godot: Vector2,
-	altitude: float,
-	viewport_size: Vector2
+	_altitude: float,
+	viewport_size: Vector2,
+	pad_normal_aero: Vector2 = Vector2(0.0, 1.0)
 ) -> void:
 	_overview_mode = false
 	var width_scale: float = clampf(viewport_size.x / REFERENCE_VIEWPORT_WIDTH, 0.55, 1.35)
-	var closeness: float = clampf(1.0 - (altitude / ZOOM_START_ALTITUDE), 0.0, 1.0)
 	var dist_to_pad: float = lander_pos_godot.distance_to(pad_pos_godot)
+	var closeness: float = clampf(1.0 - (dist_to_pad / ZOOM_START_DISTANCE), 0.0, 1.0)
 	var near_pad_weight: float = clampf(1.0 - (dist_to_pad / 320.0), 0.0, 1.0)
-	var pad_weight: float = lerpf(0.08, 0.42, closeness * near_pad_weight)
-	_target_pos = lander_pos_godot.lerp(pad_pos_godot + Vector2(0.0, -28.0), pad_weight)
+	var dock_weight: float = closeness * near_pad_weight
+	var pad_weight: float = lerpf(0.08, 0.42, dock_weight)
+	# Convert aerospace outward pad normal (+Y up) to Godot screen coordinates (+Y down)
+	# so the framing offset always sits 28px in front of the pad along its approach lane.
+	var pad_normal_godot := Vector2(pad_normal_aero.x, -pad_normal_aero.y)
+	if pad_normal_godot.length_squared() < 1e-6:
+		pad_normal_godot = Vector2(0.0, -1.0)
+	else:
+		pad_normal_godot = pad_normal_godot.normalized()
+	_target_pos = lander_pos_godot.lerp(pad_pos_godot + pad_normal_godot * PAD_APPROACH_OFFSET, pad_weight)
 	var base_z: float = FLIGHT_BASE_ZOOM * width_scale
 	var max_z: float = FLIGHT_MAX_ZOOM * width_scale
-	_target_zoom = lerpf(base_z, max_z, closeness * near_pad_weight)
+	_target_zoom = lerpf(base_z, max_z, dock_weight)
 
 
 func is_in_overview_mode() -> bool:

@@ -765,7 +765,8 @@ func _test_blind_autopilot_sensors_and_gate_navigation() -> void:
 	var tel0: Dictionary = runner._sample_telemetry()
 
 	# Assert 1: Blind sensor fields match exact geometry
-	_assert_near(float(tel0["lidar_down"]), float(tel0["lidar_y"]), 1e-9, "lidar_down must equal lidar_y")
+	var expected_lidar_y: float = float(tel0["lidar_up"]) if float(tel0["dy_to_pad"]) > 0.0 else float(tel0["lidar_down"])
+	_assert_near(float(tel0["lidar_y"]), expected_lidar_y, 1e-9, "lidar_y must align with lidar_up when dy_to_pad > 0 else lidar_down")
 	_assert_near(float(tel0["dy_to_pad"]), float(gate_lvl["pad_y"]) - float(tel0["pos_y"]), 1e-6, "dy_to_pad signed vertical delta")
 	_assert_true(float(tel0["obstacle_dist"]) > 0.0 and float(tel0["obstacle_dist"]) < 900.0, "Gate obstacle must be detected ahead from launch pad")
 	_assert_near(float(tel0["obstacle_gap_height"]), expected_gap_hi - expected_gap_lo, 1e-3, "obstacle_gap_height matches gate vertical gap")

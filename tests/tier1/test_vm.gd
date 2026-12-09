@@ -670,3 +670,11 @@ fn on_tick() {
 
 	_assert_eq(vm_a.get_persistent_vars(), vm_b.get_persistent_vars(), "Determinism persistent vars parity")
 	_assert_eq(vm_a.get_debug_log(), vm_b.get_debug_log(), "Determinism debug log parity")
+
+	# Phase A tick-0 fault must still account ops_used and ticks_executed for avg_gas_per_tick
+	var vm_init_fault = Vm.new()
+	_assert_true(vm_init_fault.load_source("let bad = 1.0 / 0.0\nfn on_tick() {}\n")["ok"], "Phase A fault script compiles")
+	var init_fault_res: Dictionary = vm_init_fault.execute_tick({}, 0)
+	_assert_true(not bool(init_fault_res["ok"]), "Phase A div-by-zero must fault on tick 0")
+	_assert_true(int(init_fault_res["ops_used"]) > 0, "Phase A fault must report ops_used > 0")
+	_assert_true(vm_init_fault.get_avg_gas_per_tick() > 0.0, "Phase A tick-0 fault must be counted in get_avg_gas_per_tick()")

@@ -17,10 +17,23 @@
         return;
       }
 
+      var reqUrl;
+      try {
+        reqUrl = new URL(request.url);
+      } catch (_err) {
+        return;
+      }
+
+      // Pass cross-origin requests (e.g. Supabase API) through untouched so COEP/CORP
+      // headers are only injected on same-origin app assets.
+      if (reqUrl.origin !== self.location.origin) {
+        return;
+      }
+
       event.respondWith(
         fetch(request)
           .then(function (response) {
-            if (response.status === 0) {
+            if (response.status === 0 || response.type === "opaque") {
               return response;
             }
             var headers = new Headers(response.headers);

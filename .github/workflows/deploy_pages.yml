@@ -2,7 +2,7 @@ name: Deploy Web Build to GitHub Pages
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2]
   workflow_dispatch:
 
 permissions:
@@ -20,13 +20,22 @@ env:
 
 jobs:
   build:
-    name: Export Playable Web Build (COOP/COEP)
+    name: Export Playable Web Builds (v1 at / and v2 at /v2/)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
-      - name: Checkout repository
+      - name: Checkout v1 (main) into v1_src
         uses: actions/checkout@v4.2.2
+        with:
+          ref: ${{ github.ref_name == 'main' && github.sha || 'main' }}
+          path: v1_src
+
+      - name: Checkout v2 into v2_src
+        uses: actions/checkout@v4.2.2
+        with:
+          ref: ${{ github.ref_name == 'v2' && github.sha || 'v2' }}
+          path: v2_src
 
       - name: Set up Python
         uses: actions/setup-python@v5.6.0
@@ -34,7 +43,10 @@ jobs:
           python-version: "3.12"
 
       - name: Lint repository filenames (lowercase snake_case)
-        run: python3 tools/lint_filenames.py
+        run: |
+          set -euo pipefail
+          python3 v1_src/tools/lint_filenames.py
+          python3 v2_src/tools/lint_filenames.py
 
       - name: Cache Godot headless binary
         id: cache-godot-pages
@@ -55,11 +67,15 @@ jobs:
           chmod +x ~/.local/share/godot-ci/"Godot_v${GODOT_VERSION}_linux.x86_64"
           rm -f "/tmp/${ZIP_NAME}"
 
-      - name: Run Tier 1 headless gate before publishing
+      - name: Run Tier 1 headless gate on triggering branch
         run: |
           set -euo pipefail
           GODOT_BIN="$HOME/.local/share/godot-ci/Godot_v${GODOT_VERSION}_linux.x86_64"
-          "$GODOT_BIN" --headless --path . --script res://tests/tier1/run_tier1.gd
+          if [ "${{ github.ref_name }}" = "main" ]; then
+            "$GODOT_BIN" --headless --path v1_src --script res://tests/tier1/run_tier1.gd
+          else
+            "$GODOT_BIN" --headless --path v2_src --script res://tests/tier1/run_tier1.gd
+          fi
 
       - name: Cache Godot export templates
         id: cache-templates-pages
@@ -80,25 +96,32 @@ jobs:
           mv /tmp/godot_tpl/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/"
           rm -rf /tmp/godot_tpl "/tmp/${TPZ_NAME}"
 
-      - name: Export Godot Web build (Compatibility + SharedArrayBuffer)
+      - name: Export v1 Web build to site root (/)
         run: |
           set -euo pipefail
-          mkdir -p build/web
+          mkdir -p build/pages
           GODOT_BIN="$HOME/.local/share/godot-ci/Godot_v${GODOT_VERSION}_linux.x86_64"
-          "$GODOT_BIN" --headless --path . --export-release "Web" build/web/index.html
+          "$GODOT_BIN" --headless --path v1_src --export-release "Web" "$PWD/build/pages/index.html"
+          python3 v2_src/tools/web/prepare_github_pages.py build/pages --site-root build/pages
 
-      - name: Bundle COI service worker and .nojekyll for GitHub Pages
+      - name: Export v2 Web build to subpath (/v2/)
+        env:
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
         run: |
           set -euo pipefail
-          python3 tools/web/prepare_github_pages.py build/web
+          mkdir -p build/pages/v2
+          GODOT_BIN="$HOME/.local/share/godot-ci/Godot_v${GODOT_VERSION}_linux.x86_64"
+          "$GODOT_BIN" --headless --path v2_src --export-release "Web" "$PWD/build/pages/v2/index.html"
+          python3 v2_src/tools/web/prepare_github_pages.py build/pages/v2 --site-root build/pages
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5.0.0
 
-      - name: Upload GitHub Pages artifact
+      - name: Upload combined GitHub Pages artifact (/ and /v2/)
         uses: actions/upload-pages-artifact@v3.0.1
         with:
-          path: build/web
+          path: build/pages
 
   deploy:
     name: Deploy to GitHub Pages

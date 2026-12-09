@@ -128,6 +128,7 @@ func _test_supabase_config_defaults_env_overrides_and_schema_sql_contract() -> v
 	var default_pub: String = SupabaseConfig.get_publishable_key({"SUPABASE_PUBLISHABLE_KEY": ""})
 	var override_url: String = SupabaseConfig.get_supabase_url({"SUPABASE_URL": "https://override.supabase.co/"})
 	var override_pub: String = SupabaseConfig.get_publishable_key({"SUPABASE_PUBLISHABLE_KEY": "sb_publishable_custom"})
+	var override_anon: String = SupabaseConfig.get_publishable_key({"SUPABASE_ANON_KEY": "sb_anon_custom"})
 	var empty_svc: String = SupabaseConfig.get_service_role_key({"SUPABASE_SERVICE_ROLE_KEY": ""})
 	var env_svc: String = SupabaseConfig.get_service_role_key({"SUPABASE_SERVICE_ROLE_KEY": "svc_from_env"})
 
@@ -136,6 +137,7 @@ func _test_supabase_config_defaults_env_overrides_and_schema_sql_contract() -> v
 	_assert_eq(default_pub, "sb_publishable_60Ju_YC-3Ti9i9V6hEUbVg_BkYQuVqY", "Default publishable key must match configured key")
 	_assert_eq(override_url, "https://override.supabase.co", "SUPABASE_URL override must strip trailing slash")
 	_assert_eq(override_pub, "sb_publishable_custom", "SUPABASE_PUBLISHABLE_KEY override must take precedence")
+	_assert_eq(override_anon, "sb_anon_custom", "SUPABASE_ANON_KEY override must be supported")
 	_assert_eq(empty_svc, "", "Service role key must default to empty string when unset")
 	_assert_eq(env_svc, "svc_from_env", "Service role key must read from env override")
 

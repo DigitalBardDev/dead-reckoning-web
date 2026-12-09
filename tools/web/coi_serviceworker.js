@@ -84,7 +84,7 @@
   };
 
   navigator.serviceWorker
-    .register(swUrl)
+    .register(swUrl, { scope: "./" })
     .then(function (registration) {
       registration.addEventListener("updatefound", function () {
         var installing = registration.installing;

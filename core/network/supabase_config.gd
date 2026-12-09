@@ -7,11 +7,22 @@ const DEFAULT_SUPABASE_URL: String = "https://xhvedmqpxvdkodxiptvc.supabase.co"
 const DEFAULT_PUBLISHABLE_KEY: String = "sb_publishable_60Ju_YC-3Ti9i9V6hEUbVg_BkYQuVqY"
 
 const ENV_SUPABASE_URL: String = "SUPABASE_URL"
+const ENV_ANON_KEY: String = "SUPABASE_ANON_KEY"
 const ENV_PUBLISHABLE_KEY: String = "SUPABASE_PUBLISHABLE_KEY"
 const ENV_SERVICE_ROLE_KEY: String = "SUPABASE_SERVICE_ROLE_KEY"
 
 const TABLE_PROFILES: String = "profiles"
 const TABLE_LEADERBOARD_RUNS: String = "leaderboard_runs"
+
+
+static func _get_web_runtime_value(key: String) -> String:
+	if not OS.has_feature("web"):
+		return ""
+	if key != ENV_SUPABASE_URL and key != ENV_ANON_KEY and key != ENV_PUBLISHABLE_KEY:
+		return ""
+	var js: String = "(function(){var c=window.__DEAD_RECKONING_CONFIG__;return (c&&typeof c['%s']==='string')?c['%s']:'';})()" % [key, key]
+	var val: Variant = JavaScriptBridge.eval(js, true)
+	return str(val).strip_edges() if val != null else ""
 
 
 static func get_supabase_url(env_override: Dictionary = {}) -> String:
@@ -20,6 +31,8 @@ static func get_supabase_url(env_override: Dictionary = {}) -> String:
 		candidate = str(env_override[ENV_SUPABASE_URL]).strip_edges()
 	if candidate.is_empty():
 		candidate = OS.get_environment(ENV_SUPABASE_URL).strip_edges()
+	if candidate.is_empty():
+		candidate = _get_web_runtime_value(ENV_SUPABASE_URL)
 	if candidate.is_empty():
 		candidate = DEFAULT_SUPABASE_URL
 	while candidate.ends_with("/"):
@@ -31,8 +44,16 @@ static func get_publishable_key(env_override: Dictionary = {}) -> String:
 	var candidate: String = ""
 	if env_override.has(ENV_PUBLISHABLE_KEY):
 		candidate = str(env_override[ENV_PUBLISHABLE_KEY]).strip_edges()
+	if candidate.is_empty() and env_override.has(ENV_ANON_KEY):
+		candidate = str(env_override[ENV_ANON_KEY]).strip_edges()
 	if candidate.is_empty():
 		candidate = OS.get_environment(ENV_PUBLISHABLE_KEY).strip_edges()
+	if candidate.is_empty():
+		candidate = OS.get_environment(ENV_ANON_KEY).strip_edges()
+	if candidate.is_empty():
+		candidate = _get_web_runtime_value(ENV_PUBLISHABLE_KEY)
+	if candidate.is_empty():
+		candidate = _get_web_runtime_value(ENV_ANON_KEY)
 	if candidate.is_empty():
 		candidate = DEFAULT_PUBLISHABLE_KEY
 	return candidate

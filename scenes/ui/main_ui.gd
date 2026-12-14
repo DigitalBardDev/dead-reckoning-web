@@ -54,6 +54,8 @@ var _current_seed: int = 101
 var _current_mode: String = SimControllerScript.MODE_AUTOPILOT
 var _unlock_all_sensors_for_testing: bool = UNLOCK_ALL_SENSORS_FOR_TESTING
 var _sandbox_unlock_active: bool = false
+var _active_run_is_sandbox: bool = false
+var _summary_submit_busy: bool = false
 var _suppress_script_autosave: bool = false
 var _sim_speed: float = 1.0
 var _is_paused: bool = false
@@ -92,6 +94,7 @@ var _console_panel: VBoxContainer
 var _console_toggle_btn: Button
 var _console_clear_btn: Button
 var _right_pane: Control
+var _vp_container: SubViewportContainer
 var _sub_vp: SubViewport
 var _tier_select: OptionButton
 var _level_select: OptionButton
@@ -130,6 +133,7 @@ var _summary_hash_field: LineEdit
 var _summary_breakdown_label: Label
 var _summary_feedback_label: Label
 var _summary_copy_receipt_btn: Button
+var _summary_submit_lb_btn: Button
 var _summary_next_btn: Button
 
 
@@ -170,28 +174,44 @@ func _is_text_focus_active() -> bool:
 	var vp: Viewport = get_viewport()
 	if vp != null:
 		var focus_owner: Control = vp.gui_get_focus_owner()
-		if (focus_owner is TextEdit) or (focus_owner is LineEdit):
+		if (focus_owner is TextEdit) or (focus_owner is LineEdit) or (focus_owner is SpinBox):
 			return true
 	var tree: SceneTree = get_tree()
 	if tree != null and tree.root != null:
 		var root_focus: Control = tree.root.gui_get_focus_owner()
-		if (root_focus is TextEdit) or (root_focus is LineEdit):
+		if (root_focus is TextEdit) or (root_focus is LineEdit) or (root_focus is SpinBox):
 			return true
 	return false
 
 
+func _is_any_modal_open() -> bool:
+	return (_summary_modal != null and _summary_modal.visible) or (_v2_panels != null and _v2_panels.is_any_panel_open())
+
+
+func _release_gui_focus() -> void:
+	if _code_edit != null and _code_edit.has_focus():
+		_code_edit.release_focus()
+	var vp: Viewport = get_viewport()
+	if vp != null:
+		vp.gui_release_focus()
+	var tree: SceneTree = get_tree()
+	if tree != null and tree.root != null:
+		tree.root.gui_release_focus()
+
+
 func _unhandled_input(event: InputEvent) -> void:
+	var modal_open: bool = _is_any_modal_open()
 	if event is InputEventKey:
 		var sandbox_ev: InputEventKey = event
 		if sandbox_ev.pressed and not sandbox_ev.echo and sandbox_ev.ctrl_pressed and sandbox_ev.shift_pressed and sandbox_ev.keycode == KEY_U:
-			if not _is_text_focus_active():
+			if not _is_text_focus_active() and not modal_open:
 				toggle_sandbox_unlock()
 				if get_viewport() != null:
 					get_viewport().set_input_as_handled()
 				return
 
 	if event.is_action_pressed("restart_run"):
-		if _is_text_focus_active():
+		if _is_text_focus_active() or modal_open:
 			return
 		_on_reset_pressed()
 		get_viewport().set_input_as_handled()
@@ -207,11 +227,7 @@ func _unhandled_input(event: InputEvent) -> void:
 
 	if is_shift_press:
 		if _sim_controller != null and not _sim_controller.is_running():
-			if _is_text_focus_active():
-				return
-			if _summary_modal != null and _summary_modal.visible:
-				return
-			if _v2_panels != null and _v2_panels.is_any_panel_open():
+			if _is_text_focus_active() or modal_open:
 				return
 			_on_launch_pressed()
 			if get_viewport() != null:
@@ -410,6 +426,7 @@ func is_sandbox_unlock_active() -> bool:
 
 
 func set_sandbox_unlock_active(enabled: bool) -> void:
+	var was_sandbox: bool = _sandbox_unlock_active
 	_sandbox_unlock_active = enabled
 	if not _sandbox_unlock_active and not is_level_accessible(_current_level_id):
 		_current_level_id = SaveManagerV2.INITIAL_LEVEL_ID
@@ -417,6 +434,8 @@ func set_sandbox_unlock_active(enabled: bool) -> void:
 		if _seed_spin != null:
 			_seed_spin.set_value_no_signal(_current_seed)
 		_load_script_for_current_level()
+	if was_sandbox and not _sandbox_unlock_active and is_node_ready():
+		_preview_current_selection()
 	_sync_tier_and_level_dropdowns(_current_level_id)
 	_refresh_v2_status_ui()
 	if _sandbox_badge != null:
@@ -484,7 +503,7 @@ func set_save_v2_path(save_path: String, v1_path: String = "user://v1_unused_mig
 		if _seed_spin != null:
 			_seed_spin.set_value_no_signal(_current_seed)
 	_sync_tier_and_level_dropdowns(_current_level_id)
-	_load_script_for_current_level()
+	_load_script_for_current_level(true)
 	_refresh_personal_best_label()
 	_refresh_v2_status_ui()
 	_load_matching_pb_ghost()
@@ -578,8 +597,8 @@ func _make_btn_style(bg: Color, border: Color, pad_x: float = 8.0, pad_y: float 
 	return UiTheme.make_btn_style(bg, border, pad_x, pad_y)
 
 
-func _style_button(btn: Button, normal_bg: Color, hover_bg: Color, pressed_bg: Color, border: Color, pad_x: float = 8.0) -> void:
-	UiTheme.style_button(btn, normal_bg, hover_bg, pressed_bg, border, pad_x, 3.0, 12)
+func _style_button(btn: Button, normal_bg: Color, hover_bg: Color, pressed_bg: Color, border: Color, pad_x: float = 8.0, font_size: int = 12) -> void:
+	UiTheme.style_button(btn, normal_bg, hover_bg, pressed_bg, border, pad_x, 3.0, font_size)
 
 
 func _make_vdivider() -> ColorRect:
@@ -597,14 +616,14 @@ func _build_ui() -> void:
 	outer_vbox.add_theme_constant_override("separation", 0)
 	add_child(outer_vbox)
 
-	# Row 1: Primary Command & Flight Simulation Bar (always accessible)
+	# Row 1: Primary Command & Flight Simulation Bar (sized cleanly for 1152x648 with or without SANDBOX badge)
 	var top_bar_panel := PanelContainer.new()
 	top_bar_panel.name = "TopCommandBar"
-	top_bar_panel.add_theme_stylebox_override("panel", _make_chrome_style(Color(0.07, 0.10, 0.15, 1.0), Color(0.18, 0.25, 0.35, 1.0), 8.0, 4.0))
+	top_bar_panel.add_theme_stylebox_override("panel", _make_chrome_style(Color(0.07, 0.10, 0.15, 1.0), Color(0.18, 0.25, 0.35, 1.0), 6.0, 4.0))
 	outer_vbox.add_child(top_bar_panel)
 
 	var top_bar := HBoxContainer.new()
-	top_bar.add_theme_constant_override("separation", 6)
+	top_bar.add_theme_constant_override("separation", 4)
 	top_bar_panel.add_child(top_bar)
 
 	_toggle_pane_btn = Button.new()
@@ -613,12 +632,12 @@ func _build_ui() -> void:
 	_toggle_pane_btn.toggle_mode = true
 	_toggle_pane_btn.button_pressed = true
 	_toggle_pane_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_toggle_pane_btn, Color(0.11, 0.16, 0.23, 1.0), Color(0.16, 0.22, 0.31, 1.0), Color(0.14, 0.26, 0.36, 1.0), Color(0.28, 0.40, 0.54, 0.90), 8.0)
+	_style_button(_toggle_pane_btn, Color(0.11, 0.16, 0.23, 1.0), Color(0.16, 0.22, 0.31, 1.0), Color(0.14, 0.26, 0.36, 1.0), Color(0.28, 0.40, 0.54, 0.90), 6.0, 11)
 	top_bar.add_child(_toggle_pane_btn)
 
 	var title_lbl := Label.new()
-	title_lbl.text = "DEAD RECKONING"
-	title_lbl.add_theme_font_size_override("font_size", 13)
+	title_lbl.text = "AUTOPILOT.SCRIPT"
+	title_lbl.add_theme_font_size_override("font_size", 12)
 	title_lbl.add_theme_color_override("font_color", Color(0.84, 0.92, 1.0, 1.0))
 	top_bar.add_child(title_lbl)
 
@@ -626,9 +645,9 @@ func _build_ui() -> void:
 	_sandbox_badge.name = "SandboxBadge"
 	_sandbox_badge.text = "SANDBOX"
 	_sandbox_badge.visible = false
-	_sandbox_badge.add_theme_font_size_override("font_size", 11)
+	_sandbox_badge.add_theme_font_size_override("font_size", 10)
 	_sandbox_badge.add_theme_color_override("font_color", Color(1.0, 0.84, 0.34, 1.0))
-	_sandbox_badge.add_theme_stylebox_override("normal", _make_btn_style(Color(0.26, 0.18, 0.04, 0.95), Color(0.95, 0.72, 0.22, 0.90), 6.0, 2.0))
+	_sandbox_badge.add_theme_stylebox_override("normal", _make_btn_style(Color(0.26, 0.18, 0.04, 0.95), Color(0.95, 0.72, 0.22, 0.90), 5.0, 2.0))
 	top_bar.add_child(_sandbox_badge)
 
 	top_bar.add_child(_make_vdivider())
@@ -636,7 +655,11 @@ func _build_ui() -> void:
 	_tier_select = OptionButton.new()
 	_tier_select.name = "TierSelect"
 	_tier_select.focus_mode = Control.FOCUS_NONE
-	_tier_select.add_theme_font_size_override("font_size", 12)
+	_tier_select.fit_to_longest_item = false
+	_tier_select.custom_minimum_size = Vector2(92.0, 0.0)
+	_tier_select.clip_text = true
+	_tier_select.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_tier_select.add_theme_font_size_override("font_size", 11)
 	for t_lbl in TIER_LABELS:
 		_tier_select.add_item(t_lbl)
 	_tier_select.select(0)
@@ -645,30 +668,31 @@ func _build_ui() -> void:
 	_level_select = OptionButton.new()
 	_level_select.name = "LevelSelect"
 	_level_select.focus_mode = Control.FOCUS_NONE
-	_level_select.custom_minimum_size = Vector2(184.0, 0.0)
-	_level_select.add_theme_font_size_override("font_size", 12)
+	_level_select.fit_to_longest_item = false
+	_level_select.clip_text = true
+	_level_select.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_level_select.custom_minimum_size = Vector2(148.0, 0.0)
+	_level_select.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_level_select.add_theme_font_size_override("font_size", 11)
 	top_bar.add_child(_level_select)
 	_populate_levels_for_tier(0)
 
 	_mode_select = OptionButton.new()
 	_mode_select.name = "ModeSelect"
 	_mode_select.focus_mode = Control.FOCUS_NONE
-	_mode_select.custom_minimum_size = Vector2(92.0, 0.0)
-	_mode_select.add_theme_font_size_override("font_size", 12)
+	_mode_select.fit_to_longest_item = false
+	_mode_select.custom_minimum_size = Vector2(84.0, 0.0)
+	_mode_select.add_theme_font_size_override("font_size", 11)
 	_mode_select.add_item("Manual")
 	_mode_select.add_item("Autopilot")
 	_mode_select.select(1)
 	top_bar.add_child(_mode_select)
 
-	var spacer := Control.new()
-	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	top_bar.add_child(spacer)
-
 	_launch_btn = Button.new()
 	_launch_btn.name = "LaunchBtn"
 	_launch_btn.text = "Launch / Run"
 	_launch_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_launch_btn, Color(0.10, 0.42, 0.28, 1.0), Color(0.14, 0.52, 0.35, 1.0), Color(0.08, 0.34, 0.22, 1.0), Color(0.32, 0.86, 0.56, 0.95), 10.0)
+	_style_button(_launch_btn, Color(0.10, 0.42, 0.28, 1.0), Color(0.14, 0.52, 0.35, 1.0), Color(0.08, 0.34, 0.22, 1.0), Color(0.32, 0.86, 0.56, 0.95), 8.0, 11)
 	top_bar.add_child(_launch_btn)
 
 	_pause_btn = Button.new()
@@ -676,7 +700,7 @@ func _build_ui() -> void:
 	_pause_btn.text = "Pause"
 	_pause_btn.toggle_mode = true
 	_pause_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_pause_btn, Color(0.12, 0.16, 0.23, 1.0), Color(0.17, 0.22, 0.30, 1.0), Color(0.42, 0.30, 0.08, 1.0), Color(0.30, 0.40, 0.54, 0.85), 8.0)
+	_style_button(_pause_btn, Color(0.12, 0.16, 0.23, 1.0), Color(0.17, 0.22, 0.30, 1.0), Color(0.42, 0.30, 0.08, 1.0), Color(0.30, 0.40, 0.54, 0.85), 6.0, 11)
 	top_bar.add_child(_pause_btn)
 
 	var speed_group := HBoxContainer.new()
@@ -689,21 +713,21 @@ func _build_ui() -> void:
 	_speed_1x_btn.toggle_mode = true
 	_speed_1x_btn.button_pressed = true
 	_speed_1x_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_speed_1x_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.15, 0.34, 0.48, 1.0), Color(0.28, 0.44, 0.60, 0.85), 7.0)
+	_style_button(_speed_1x_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.15, 0.34, 0.48, 1.0), Color(0.28, 0.44, 0.60, 0.85), 5.0, 11)
 	speed_group.add_child(_speed_1x_btn)
 
 	_speed_2x_btn = Button.new()
 	_speed_2x_btn.text = "2x"
 	_speed_2x_btn.toggle_mode = true
 	_speed_2x_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_speed_2x_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.15, 0.34, 0.48, 1.0), Color(0.28, 0.44, 0.60, 0.85), 7.0)
+	_style_button(_speed_2x_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.15, 0.34, 0.48, 1.0), Color(0.28, 0.44, 0.60, 0.85), 5.0, 11)
 	speed_group.add_child(_speed_2x_btn)
 
 	_speed_4x_btn = Button.new()
 	_speed_4x_btn.text = "4x"
 	_speed_4x_btn.toggle_mode = true
 	_speed_4x_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_speed_4x_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.15, 0.34, 0.48, 1.0), Color(0.28, 0.44, 0.60, 0.85), 7.0)
+	_style_button(_speed_4x_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.15, 0.34, 0.48, 1.0), Color(0.28, 0.44, 0.60, 0.85), 5.0, 11)
 	speed_group.add_child(_speed_4x_btn)
 
 	_ghost_toggle_btn = Button.new()
@@ -712,29 +736,29 @@ func _build_ui() -> void:
 	_ghost_toggle_btn.toggle_mode = true
 	_ghost_toggle_btn.button_pressed = true
 	_ghost_toggle_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_ghost_toggle_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.10, 0.28, 0.38, 1.0), Color(0.28, 0.54, 0.68, 0.85), 8.0)
+	_style_button(_ghost_toggle_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.10, 0.28, 0.38, 1.0), Color(0.28, 0.54, 0.68, 0.85), 6.0, 11)
 	top_bar.add_child(_ghost_toggle_btn)
 
 	_reset_btn = Button.new()
 	_reset_btn.name = "ResetBtn"
 	_reset_btn.text = "Reset"
 	_reset_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_reset_btn, Color(0.13, 0.16, 0.22, 1.0), Color(0.20, 0.24, 0.32, 1.0), Color(0.10, 0.12, 0.18, 1.0), Color(0.30, 0.38, 0.50, 0.85), 8.0)
+	_style_button(_reset_btn, Color(0.13, 0.16, 0.22, 1.0), Color(0.20, 0.24, 0.32, 1.0), Color(0.10, 0.12, 0.18, 1.0), Color(0.30, 0.38, 0.50, 0.85), 6.0, 11)
 	top_bar.add_child(_reset_btn)
 
-	# Row 2: Mission Utility Bar (Seed, Challenge/Receipt, Upgrades/Leaderboard/Save JSON — always accessible)
+	# Row 2: Mission Utility Bar (Seed, Challenge/Receipt, Upgrades/Leaderboard/Save JSON — always fits inside 1152px)
 	var util_bar_panel := PanelContainer.new()
 	util_bar_panel.name = "MissionUtilityBar"
-	util_bar_panel.add_theme_stylebox_override("panel", _make_chrome_style(Color(0.055, 0.08, 0.125, 1.0), Color(0.15, 0.22, 0.31, 1.0), 8.0, 3.0))
+	util_bar_panel.add_theme_stylebox_override("panel", _make_chrome_style(Color(0.055, 0.08, 0.125, 1.0), Color(0.15, 0.22, 0.31, 1.0), 6.0, 3.0))
 	outer_vbox.add_child(util_bar_panel)
 
 	var util_bar := HBoxContainer.new()
-	util_bar.add_theme_constant_override("separation", 6)
+	util_bar.add_theme_constant_override("separation", 4)
 	util_bar_panel.add_child(util_bar)
 
 	var seed_lbl := Label.new()
 	seed_lbl.text = "Seed:"
-	seed_lbl.add_theme_font_size_override("font_size", 12)
+	seed_lbl.add_theme_font_size_override("font_size", 11)
 	seed_lbl.add_theme_color_override("font_color", Color(0.66, 0.76, 0.88, 1.0))
 	util_bar.add_child(seed_lbl)
 
@@ -743,42 +767,43 @@ func _build_ui() -> void:
 	_seed_spin.max_value = 999999
 	_seed_spin.step = 1
 	_seed_spin.value = _current_seed
-	_seed_spin.custom_minimum_size = Vector2(82.0, 0.0)
+	_seed_spin.custom_minimum_size = Vector2(76.0, 0.0)
 	util_bar.add_child(_seed_spin)
 
 	_default_seed_btn = Button.new()
 	_default_seed_btn.text = "Default"
 	_default_seed_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_default_seed_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 7.0)
+	_style_button(_default_seed_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 6.0, 11)
 	util_bar.add_child(_default_seed_btn)
 
 	_randomize_seed_btn = Button.new()
 	_randomize_seed_btn.text = "Random"
 	_randomize_seed_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_randomize_seed_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 7.0)
+	_style_button(_randomize_seed_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 6.0, 11)
 	util_bar.add_child(_randomize_seed_btn)
 
 	util_bar.add_child(_make_vdivider())
 
 	_receipt_input = LineEdit.new()
 	_receipt_input.name = "ReceiptSeedInput"
-	_receipt_input.placeholder_text = "Paste receipt or level:seed (e.g. triple_gate:4049)"
+	_receipt_input.placeholder_text = "Paste receipt or level:seed (e.g. E01:101)"
+	_receipt_input.custom_minimum_size = Vector2(120.0, 0.0)
 	_receipt_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	UiTheme.style_text_box(_receipt_input, 12, 8.0, 2.0)
+	UiTheme.style_text_box(_receipt_input, 11, 6.0, 2.0)
 	util_bar.add_child(_receipt_input)
 
 	_load_receipt_btn = Button.new()
 	_load_receipt_btn.name = "LoadReceiptBtn"
 	_load_receipt_btn.text = "Load"
 	_load_receipt_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_load_receipt_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 7.0)
+	_style_button(_load_receipt_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 6.0, 11)
 	util_bar.add_child(_load_receipt_btn)
 
 	_paste_receipt_btn = Button.new()
 	_paste_receipt_btn.name = "PasteReceiptBtn"
 	_paste_receipt_btn.text = "Paste Receipt"
 	_paste_receipt_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_paste_receipt_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 7.0)
+	_style_button(_paste_receipt_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 6.0, 11)
 	util_bar.add_child(_paste_receipt_btn)
 
 	util_bar.add_child(_make_vdivider())
@@ -787,21 +812,21 @@ func _build_ui() -> void:
 	_upgrades_btn.name = "UpgradesBtn"
 	_upgrades_btn.text = "Upgrades"
 	_upgrades_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_upgrades_btn, Color(0.11, 0.16, 0.24, 1.0), Color(0.16, 0.24, 0.36, 1.0), Color(0.09, 0.13, 0.20, 1.0), Color(0.30, 0.46, 0.64, 0.90), 8.0)
+	_style_button(_upgrades_btn, Color(0.11, 0.16, 0.24, 1.0), Color(0.16, 0.24, 0.36, 1.0), Color(0.09, 0.13, 0.20, 1.0), Color(0.30, 0.46, 0.64, 0.90), 7.0, 11)
 	util_bar.add_child(_upgrades_btn)
 
 	_leaderboard_btn = Button.new()
 	_leaderboard_btn.name = "LeaderboardBtn"
 	_leaderboard_btn.text = "Leaderboard"
 	_leaderboard_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_leaderboard_btn, Color(0.11, 0.16, 0.24, 1.0), Color(0.16, 0.24, 0.36, 1.0), Color(0.09, 0.13, 0.20, 1.0), Color(0.30, 0.46, 0.64, 0.90), 8.0)
+	_style_button(_leaderboard_btn, Color(0.11, 0.16, 0.24, 1.0), Color(0.16, 0.24, 0.36, 1.0), Color(0.09, 0.13, 0.20, 1.0), Color(0.30, 0.46, 0.64, 0.90), 7.0, 11)
 	util_bar.add_child(_leaderboard_btn)
 
 	_save_json_btn = Button.new()
 	_save_json_btn.name = "SaveJsonBtn"
 	_save_json_btn.text = "Save JSON"
 	_save_json_btn.focus_mode = Control.FOCUS_NONE
-	_style_button(_save_json_btn, Color(0.11, 0.16, 0.24, 1.0), Color(0.16, 0.24, 0.36, 1.0), Color(0.09, 0.13, 0.20, 1.0), Color(0.30, 0.46, 0.64, 0.90), 8.0)
+	_style_button(_save_json_btn, Color(0.11, 0.16, 0.24, 1.0), Color(0.16, 0.24, 0.36, 1.0), Color(0.09, 0.13, 0.20, 1.0), Color(0.30, 0.46, 0.64, 0.90), 7.0, 11)
 	util_bar.add_child(_save_json_btn)
 
 	# Main Split-Pane Layout (Collapsible Code/Console Drawer + Generous Flight Viewport)
@@ -1001,15 +1026,16 @@ func _build_ui() -> void:
 	_right_pane.clip_contents = true
 	_split.add_child(_right_pane)
 
-	var vp_container := SubViewportContainer.new()
-	vp_container.stretch = true
-	vp_container.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_right_pane.add_child(vp_container)
+	_vp_container = SubViewportContainer.new()
+	_vp_container.stretch = true
+	_vp_container.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_vp_container.gui_input.connect(_on_viewport_gui_input)
+	_right_pane.add_child(_vp_container)
 
 	_sub_vp = SubViewport.new()
 	_sub_vp.handle_input_locally = false
 	_sub_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
-	vp_container.add_child(_sub_vp)
+	_vp_container.add_child(_sub_vp)
 
 	# Sky backdrop inside viewport world
 	var world_bg := Polygon2D.new()
@@ -1091,21 +1117,21 @@ func _build_ui() -> void:
 		_web_bridge
 	)
 
-	# Bottom Full-Width Mission Status Strip (balanced spacing & ellipsis overrun at 1152x648)
+	# Bottom Full-Width Mission Status Strip (balanced spacing & clean right-edge margin at 1152x648)
 	var bottom_bar_panel := PanelContainer.new()
 	bottom_bar_panel.name = "MissionStatusBar"
-	bottom_bar_panel.add_theme_stylebox_override("panel", UiTheme.make_chrome_style(UiTheme.BG_SUBCHROME, UiTheme.BORDER_SUBTLE, 10.0, 5.0, true, false))
+	bottom_bar_panel.add_theme_stylebox_override("panel", UiTheme.make_chrome_style(UiTheme.BG_SUBCHROME, UiTheme.BORDER_SUBTLE, 8.0, 5.0, true, false))
 	outer_vbox.add_child(bottom_bar_panel)
 
 	var bottom_bar := HBoxContainer.new()
-	bottom_bar.add_theme_constant_override("separation", 12)
+	bottom_bar.add_theme_constant_override("separation", 8)
 	bottom_bar_panel.add_child(bottom_bar)
 
 	_pb_label = Label.new()
 	_pb_label.name = "PersonalBestLabel"
 	_pb_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_pb_label.size_flags_stretch_ratio = 1.25
-	_pb_label.custom_minimum_size = Vector2(180.0, 0.0)
+	_pb_label.custom_minimum_size = Vector2(120.0, 0.0)
 	_pb_label.clip_text = true
 	_pb_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_pb_label.mouse_filter = Control.MOUSE_FILTER_PASS
@@ -1298,13 +1324,13 @@ func _build_summary_modal(parent_node: Control) -> void:
 	_summary_copy_receipt_btn.pressed.connect(_on_copy_receipt_pressed)
 	btn_row_top.add_child(_summary_copy_receipt_btn)
 
-	var submit_lb_btn := Button.new()
-	submit_lb_btn.name = "SubmitLeaderboardBtn"
-	submit_lb_btn.text = "Submit LB"
-	submit_lb_btn.focus_mode = Control.FOCUS_NONE
-	UiTheme.style_accent_button(submit_lb_btn, 10.0, 4.0)
-	submit_lb_btn.pressed.connect(_on_summary_submit_lb_pressed)
-	btn_row_top.add_child(submit_lb_btn)
+	_summary_submit_lb_btn = Button.new()
+	_summary_submit_lb_btn.name = "SubmitLeaderboardBtn"
+	_summary_submit_lb_btn.text = "Submit LB"
+	_summary_submit_lb_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_accent_button(_summary_submit_lb_btn, 10.0, 4.0)
+	_summary_submit_lb_btn.pressed.connect(_on_summary_submit_lb_pressed)
+	btn_row_top.add_child(_summary_submit_lb_btn)
 
 	var btn_row_bottom := HBoxContainer.new()
 	btn_row_bottom.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -1352,9 +1378,22 @@ func _wire_signals() -> void:
 	_load_receipt_btn.pressed.connect(_on_load_receipt_pressed)
 	_paste_receipt_btn.pressed.connect(_on_paste_receipt_pressed)
 	_receipt_input.text_submitted.connect(func(txt: String): load_receipt_or_seed_text(txt))
-	_upgrades_btn.pressed.connect(func(): _v2_panels.open_upgrades())
-	_leaderboard_btn.pressed.connect(func(): _v2_panels.open_leaderboard())
-	_save_json_btn.pressed.connect(func(): _v2_panels.open_save_json())
+	_receipt_input.gui_input.connect(_on_receipt_input_gui_input)
+	_upgrades_btn.pressed.connect(func():
+		if _summary_modal != null:
+			_summary_modal.visible = false
+		_v2_panels.open_upgrades()
+	)
+	_leaderboard_btn.pressed.connect(func():
+		if _summary_modal != null:
+			_summary_modal.visible = false
+		_v2_panels.open_leaderboard()
+	)
+	_save_json_btn.pressed.connect(func():
+		if _summary_modal != null:
+			_summary_modal.visible = false
+		_v2_panels.open_save_json()
+	)
 	_wrap_toggle_btn.toggled.connect(set_code_wrap_enabled)
 	_editor_diag_btn.pressed.connect(_on_editor_diag_pressed)
 	_console_toggle_btn.pressed.connect(_on_toggle_console_pressed)
@@ -1586,6 +1625,28 @@ func _on_mode_selected(index: int) -> void:
 	_preview_current_selection()
 
 
+func _on_viewport_gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var mb: InputEventMouseButton = event
+		if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+			_release_gui_focus()
+
+
+func _on_receipt_input_gui_input(event: InputEvent) -> void:
+	if event is InputEventKey:
+		var kev: InputEventKey = event
+		if kev.pressed and not kev.echo and (kev.ctrl_pressed or kev.meta_pressed) and kev.keycode == KEY_V:
+			if _receipt_input != null:
+				_receipt_input.accept_event()
+			var raw_clip: String = ""
+			if DisplayServer.get_name() != "headless":
+				raw_clip = DisplayServer.clipboard_get()
+			if not raw_clip.strip_edges().is_empty():
+				_on_receipt_pasted(raw_clip)
+			elif _web_bridge != null:
+				_web_bridge.request_paste(Callable(self, "_on_receipt_pasted"))
+
+
 func _on_load_receipt_pressed() -> void:
 	if _receipt_input == null:
 		return
@@ -1606,7 +1667,11 @@ func load_receipt_or_seed_text(raw_text: String) -> Dictionary:
 	var parsed: Dictionary = RunReceipt.parse_receipt_or_seed(raw_text, _current_level_id)
 	if not parsed["ok"]:
 		var err_msg: String = str(parsed.get("error", "Invalid receipt or seed."))
-		_push_console("[RECEIPT] %s" % err_msg)
+		if _hud_fault_badge != null:
+			_hud_fault_badge.visible = true
+			_hud_fault_badge.text = "RECEIPT ERROR: %s" % err_msg
+		_set_editor_diagnostic("RECEIPT ERROR: %s" % err_msg, true, -1)
+		_push_console("[RECEIPT] Error: %s" % err_msg)
 		return parsed
 
 	var target_level: String = str(parsed["level_id"])
@@ -1616,6 +1681,10 @@ func load_receipt_or_seed_text(raw_text: String) -> Dictionary:
 	if LevelDefinitions.has_level(target_level):
 		if not is_level_accessible(target_level):
 			var lock_err := {"ok": false, "error": "Level '%s' is locked. Clear previous levels to unlock it." % target_level}
+			if _hud_fault_badge != null:
+				_hud_fault_badge.visible = true
+				_hud_fault_badge.text = "LOCKED: %s" % str(lock_err["error"])
+			_set_editor_diagnostic("LOCKED: %s" % str(lock_err["error"]), true, -1)
 			_push_console("[LOCKED] %s" % str(lock_err["error"]))
 			return lock_err
 		_current_level_id = target_level
@@ -1648,11 +1717,22 @@ func _on_code_edit_text_changed() -> void:
 	_update_editor_cursor_label()
 	if _suppress_script_autosave or _save_v2 == null or _code_edit == null:
 		return
+	if LevelDefinitions.is_v2_level(_current_level_id) and not _save_v2.is_level_unlocked(_current_level_id):
+		return
 	_save_v2.save_script_draft(_current_level_id, _code_edit.text, true)
 
 
-func _load_script_for_current_level() -> void:
+func _load_script_for_current_level(force_reload: bool = false) -> void:
 	if _code_edit == null:
+		return
+	var current_text: String = _code_edit.text
+	var has_custom_code: bool = (not current_text.strip_edges().is_empty()) and (not StarterTemplate.is_starter_template(current_text))
+	if not force_reload and has_custom_code:
+		if _save_v2 != null and (not LevelDefinitions.is_v2_level(_current_level_id) or _save_v2.is_level_unlocked(_current_level_id)):
+			_save_v2.save_script_draft(_current_level_id, current_text, true)
+		_clear_error_highlights()
+		_set_editor_diagnostic("Ready")
+		_update_editor_cursor_label()
 		return
 	var saved_draft: String = _save_v2.get_saved_script(_current_level_id) if _save_v2 != null else ""
 	_suppress_script_autosave = true
@@ -1665,7 +1745,7 @@ func _load_script_for_current_level() -> void:
 
 func reset_script_to_starter_template() -> String:
 	var tmpl: String = StarterTemplate.get_template_for_level(_current_level_id)
-	if _save_v2 != null:
+	if _save_v2 != null and (not LevelDefinitions.is_v2_level(_current_level_id) or _save_v2.is_level_unlocked(_current_level_id)):
 		_save_v2.clear_saved_script(_current_level_id, true)
 	if _code_edit != null:
 		_suppress_script_autosave = true
@@ -1683,11 +1763,22 @@ func _on_load_template_pressed() -> void:
 
 
 func _on_summary_submit_lb_pressed() -> void:
+	if _summary_submit_busy or (_v2_panels != null and _v2_panels.is_lb_busy()):
+		return
+	_summary_submit_busy = true
+	if _summary_submit_lb_btn != null:
+		_summary_submit_lb_btn.disabled = true
 	if _summary_feedback_label != null:
+		_summary_feedback_label.modulate = Color(0.42, 0.95, 0.65, 1.0)
 		_summary_feedback_label.text = "Submitting run to leaderboard..."
 	var res: Dictionary = await _v2_panels.submit_last_run_async()
+	_summary_submit_busy = false
+	if _summary_submit_lb_btn != null:
+		_summary_submit_lb_btn.disabled = false
 	if _summary_feedback_label != null:
-		_summary_feedback_label.text = "Submitted pending run to leaderboard" if bool(res.get("ok", false)) else str(res.get("error", "Submit failed"))
+		var ok: bool = bool(res.get("ok", false))
+		_summary_feedback_label.modulate = Color(0.42, 0.95, 0.65, 1.0) if ok else UiTheme.TEXT_DANGER
+		_summary_feedback_label.text = "Submitted pending run to leaderboard" if ok else str(res.get("error", "Submit failed"))
 
 
 func _on_copy_pressed() -> void:
@@ -1746,13 +1837,14 @@ func _start_active_run(cap_mask_override: int = -1) -> Dictionary:
 			get_viewport().gui_release_focus()
 
 	_load_matching_pb_ghost(false)
+	_active_run_is_sandbox = _sandbox_unlock_active or _unlock_all_sensors_for_testing
 	var active_mask: int = cap_mask_override
 	if active_mask < 0:
 		active_mask = get_active_capability_mask(_current_level_id)
 
 	var script_src: String = _code_edit.text if _current_mode == SimControllerScript.MODE_AUTOPILOT else ""
 	var empty_replay_log: Array[Dictionary] = []
-	var res: Dictionary = _sim_controller.start_run(_current_level_id, _current_seed, _current_mode, script_src, empty_replay_log, active_mask)
+	var res: Dictionary = _sim_controller.start_run(_current_level_id, _current_seed, _current_mode, script_src, empty_replay_log, active_mask, _active_run_is_sandbox)
 	if not res["ok"]:
 		if res.has("errors"):
 			var first_err: Dictionary = res["errors"][0] if not res["errors"].is_empty() else {}
@@ -1798,6 +1890,8 @@ func _set_paused(paused: bool) -> void:
 		_pause_btn.text = "Resume" if paused else "Pause"
 	if _sim_controller != null:
 		_sim_controller.set_paused(paused)
+	if not paused and _current_mode == SimControllerScript.MODE_MANUAL:
+		_release_gui_focus()
 
 
 func _set_sim_speed(speed: float) -> void:
@@ -1842,9 +1936,12 @@ func _preview_current_selection() -> void:
 	_last_pb_result.clear()
 	_last_settlement.clear()
 	_last_pb_replay.clear()
+	_active_run_is_sandbox = false
 	if _hud_fault_badge != null:
 		_hud_fault_badge.visible = false
 		_hud_fault_badge.text = ""
+	if _flight_hud != null:
+		_flight_hud.clear_edge_warning()
 	_set_editor_diagnostic("Ready")
 	_load_matching_pb_ghost(false)
 	_sim_controller.preview_level(_current_level_id, _current_seed, _current_mode)
@@ -1985,7 +2082,8 @@ func _on_telemetry_updated(tel: Dictionary) -> void:
 			grav_tag,
 			wind_tag,
 			_sim_controller.get_liftoff_state(),
-			active_zone_kind
+			active_zone_kind,
+			_sim_controller.is_running()
 		)
 
 	var sim_time_sec: float = float(int(tel["tick"])) / 60.0
@@ -2040,7 +2138,13 @@ func _on_vm_fault_recorded(fault: Dictionary) -> void:
 
 
 func _on_run_finished(summary: Dictionary) -> void:
+	if _flight_hud != null:
+		_flight_hud.clear_edge_warning()
+	if _v2_panels != null:
+		_v2_panels.close_all()
+	var run_is_sandbox: bool = bool(summary.get("is_sandbox", false)) or _active_run_is_sandbox
 	_last_summary = summary.duplicate(true)
+	_last_summary["is_sandbox"] = run_is_sandbox
 	var disp: String = str(summary.get("display_status", summary.get("status", "")))
 	var final_score: int = int(summary.get("score", 0))
 	var bd: Dictionary = summary.get("score_breakdown", {})
@@ -2058,8 +2162,9 @@ func _on_run_finished(summary: Dictionary) -> void:
 	_last_verification = ver.duplicate(true)
 	_update_verification_badge(ver)
 
-	var is_ver: bool = str(_last_verification.get("verdict", "")) == "VERIFIED"
+	var is_ver: bool = (not run_is_sandbox) and str(_last_verification.get("verdict", "")) == "VERIFIED"
 	_last_pb_replay = _sim_controller.build_pb_replay_record(is_ver)
+	_last_pb_replay["is_sandbox"] = run_is_sandbox
 	var lvl_id_fin: String = str(_last_summary.get("level_id", _current_level_id))
 	var mode_fin: String = str(_last_summary.get("mode", _current_mode))
 	var seed_fin: int = int(_last_summary.get("seed", _current_seed))
@@ -2067,32 +2172,46 @@ func _on_run_finished(summary: Dictionary) -> void:
 	var prev_lm_best: Dictionary = Dictionary(prev_prog.get("best_replay", {}).get(mode_fin, {}))
 	var prev_seed_best: Dictionary = _save_v2.get_best_replay_for_seed(lvl_id_fin, mode_fin, seed_fin)
 
-	var script_src: String = _code_edit.text if _current_mode == SimControllerScript.MODE_AUTOPILOT else ""
-	_last_settlement = ProgressionEconomy.process_completed_run(
-		_save_v2,
-		_last_summary,
-		_sim_controller.get_level_config(),
-		_last_pb_replay,
-		script_src,
-		true
-	)
-	var is_landed: bool = str(_last_summary.get("status", "")) == Scoring.STATUS_LANDED
-	if is_landed and not LevelDefinitions.is_v2_level(lvl_id_fin) and str(_last_verification.get("verdict", "")) != "MISMATCH":
-		_save_v2.record_level_progress(lvl_id_fin, mode_fin, SaveManagerV2.MEDAL_BRONZE, [], _last_pb_replay, script_src, true)
+	if run_is_sandbox:
+		_last_settlement = {}
+		_last_pb_result = {
+			"recorded": false,
+			"is_new_level_best": false,
+			"is_new_seed_best": false,
+			"sandbox_blocked": true,
+		}
+	else:
+		var script_src: String = _code_edit.text if _current_mode == SimControllerScript.MODE_AUTOPILOT else ""
+		_last_settlement = ProgressionEconomy.process_completed_run(
+			_save_v2,
+			_last_summary,
+			_sim_controller.get_level_config(),
+			_last_pb_replay,
+			script_src,
+			true
+		)
+		var is_landed: bool = str(_last_summary.get("status", "")) == Scoring.STATUS_LANDED
+		if is_landed and not LevelDefinitions.is_v2_level(lvl_id_fin) and str(_last_verification.get("verdict", "")) != "MISMATCH":
+			_save_v2.record_level_progress(lvl_id_fin, mode_fin, SaveManagerV2.MEDAL_BRONZE, [], _last_pb_replay, script_src, true)
 
-	var is_new_level_best: bool = false
-	var is_new_seed_best: bool = false
-	if is_landed and str(_last_verification.get("verdict", "")) != "MISMATCH":
-		is_new_level_best = prev_lm_best.is_empty() or SaveManagerV2._is_better_replay(_last_pb_replay, prev_lm_best)
-		is_new_seed_best = prev_seed_best.is_empty() or SaveManagerV2._is_better_replay(_last_pb_replay, prev_seed_best)
-	_last_pb_result = {
-		"recorded": is_new_level_best or is_new_seed_best,
-		"is_new_level_best": is_new_level_best,
-		"is_new_seed_best": is_new_seed_best,
-	}
+		var is_new_level_best: bool = false
+		var is_new_seed_best: bool = false
+		if is_landed and str(_last_verification.get("verdict", "")) != "MISMATCH":
+			is_new_level_best = prev_lm_best.is_empty() or SaveManagerV2._is_better_replay(_last_pb_replay, prev_lm_best)
+			is_new_seed_best = prev_seed_best.is_empty() or SaveManagerV2._is_better_replay(_last_pb_replay, prev_seed_best)
+		_last_pb_result = {
+			"recorded": is_new_level_best or is_new_seed_best,
+			"is_new_level_best": is_new_level_best,
+			"is_new_seed_best": is_new_seed_best,
+		}
 	_refresh_personal_best_label()
 	_update_summary_pb_label(_last_pb_result)
-	_update_summary_v2_label(_last_settlement)
+	if run_is_sandbox:
+		if _summary_v2_label != null:
+			_summary_v2_label.text = "SANDBOX RUN (Unranked — no progression saved)"
+			_summary_v2_label.modulate = UiTheme.TEXT_WARN
+	else:
+		_update_summary_v2_label(_last_settlement)
 	_sync_tier_and_level_dropdowns(_current_level_id)
 	_load_matching_pb_ghost()
 	_refresh_v2_status_ui()
@@ -2169,6 +2288,7 @@ func _update_summary_pb_label(pb_res: Dictionary) -> void:
 func _update_summary_v2_label(settlement: Dictionary) -> void:
 	if _summary_v2_label == null:
 		return
+	_summary_v2_label.modulate = Color(0.62, 0.88, 0.98, 1.0)
 	if settlement.is_empty() or not bool(settlement.get("ok", false)):
 		_summary_v2_label.text = ""
 		return
@@ -2199,12 +2319,13 @@ func _on_copy_receipt_pressed() -> void:
 
 
 func copy_last_run_receipt() -> String:
-	if _sandbox_unlock_active:
-		if _summary_feedback_label != null:
-			_summary_feedback_label.text = "Verified receipt export blocked in sandbox unlock mode"
-		_push_console("[SANDBOX] Verified receipt export is blocked while sandbox unlock mode is active.")
-		return ""
 	var summary: Dictionary = _last_summary if not _last_summary.is_empty() else _sim_controller.get_run_summary()
+	if bool(summary.get("is_sandbox", false)) or _active_run_is_sandbox or _sandbox_unlock_active or _unlock_all_sensors_for_testing:
+		if _summary_feedback_label != null:
+			_summary_feedback_label.modulate = UiTheme.TEXT_DANGER
+			_summary_feedback_label.text = "Verified receipt export blocked in sandbox mode"
+		_push_console("[SANDBOX] Verified receipt export is blocked for sandbox runs.")
+		return ""
 	var ver: Dictionary = _last_verification if not _last_verification.is_empty() else _sim_controller.get_last_verification()
 	var receipt: String = RunReceipt.format_receipt(summary, ver)
 	_last_copied_receipt = receipt
@@ -2213,6 +2334,7 @@ func copy_last_run_receipt() -> String:
 	if OS.has_feature("web"):
 		_web_bridge.copy_text(receipt)
 	if _summary_feedback_label != null:
+		_summary_feedback_label.modulate = Color(0.42, 0.95, 0.65, 1.0)
 		_summary_feedback_label.text = "Receipt copied to clipboard"
 	_push_console("[RECEIPT] Receipt copied to clipboard (level=%s, seed=%d)." % [
 		str(summary.get("level_id", _current_level_id)),
@@ -2226,6 +2348,18 @@ func _on_verify_score_pressed() -> void:
 
 
 func verify_last_run_inline() -> Dictionary:
+	if bool(_last_summary.get("is_sandbox", false)) or _active_run_is_sandbox or _sandbox_unlock_active or _unlock_all_sensors_for_testing:
+		var sb_verdict: Dictionary = {
+			"verdict": "UNVERIFIED",
+			"skipped": true,
+			"sandbox": true,
+			"reasons": ["Score verification disabled for sandbox runs."],
+			"replayed": {},
+		}
+		_last_verification = sb_verdict.duplicate(true)
+		_update_verification_badge(sb_verdict)
+		_push_console("[SANDBOX] Score verification skipped for sandbox run.")
+		return sb_verdict
 	var verdict: Dictionary = _sim_controller.verify_last_run()
 	_last_verification = verdict.duplicate(true)
 	_update_verification_badge(verdict)
@@ -2249,7 +2383,10 @@ func _update_verification_badge(verdict: Dictionary) -> void:
 	if _summary_verify_label == null:
 		return
 	var label: String = str(verdict.get("verdict", "PENDING"))
-	if label == "VERIFIED":
+	if bool(verdict.get("sandbox", false)):
+		_summary_verify_label.text = "Score Verification: UNVERIFIED (SANDBOX)"
+		_summary_verify_label.modulate = UiTheme.TEXT_WARN
+	elif label == "VERIFIED":
 		_summary_verify_label.text = "Score Verification: VERIFIED"
 		_summary_verify_label.modulate = Color(0.35, 0.95, 0.55, 1.0)
 	elif label == "MISMATCH":
@@ -2288,6 +2425,14 @@ func _push_console(line: String) -> void:
 	if _console_output != null:
 		_console_output.text = "\n".join(_console_lines)
 		_console_output.scroll_vertical = _console_output.get_line_count()
-	if not is_console_open() and (line.begins_with("[COMPILE") or line.begins_with("[FAULT") or line.begins_with("[ERROR")):
+	var is_err_line: bool = (
+		line.begins_with("[COMPILE")
+		or line.begins_with("[FAULT")
+		or line.begins_with("[ERROR")
+		or line.begins_with("[LOCKED]")
+		or line.begins_with("[RECEIPT] Error:")
+		or line.begins_with("[SAVE_V2] Import failed:")
+	)
+	if not is_console_open() and is_err_line:
 		_console_unread_errors += 1
 		_refresh_console_toggle_label()

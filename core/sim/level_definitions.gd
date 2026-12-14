@@ -39,6 +39,8 @@ const CORRIDOR_MIN_Y: float = -120.0
 const CORRIDOR_MAX_Y: float = 700.0
 const MIN_INITIAL_FUEL: float = 80.0
 const MAX_INITIAL_FUEL: float = 320.0
+const MAX_INITIAL_FUEL_V2: float = 700.0
+const CAVE_MIN_CLEARANCE: float = 150.0
 const REF_MASS: float = 1000.0
 const REF_MAX_THRUST_UP: float = 18000.0
 const REF_MAX_THRUST_LAT: float = 4500.0
@@ -139,14 +141,25 @@ static func compute_initial_fuel(level: Dictionary) -> float:
 			obstacle_descent = maxf(0.0, pass_y - pad_y)
 		else:
 			obstacle_climb = float(level.get("elevation_span", 0.0)) * 0.25
+			if bool(level.get("is_v2_campaign", false)):
+				var max_cave_wall_top: float = -99999.0
+				for obs in level.get("obstacles", []):
+					if str(obs.get("gate_kind", "")) == "cave_wall":
+						var wall_top: float = float(obs["center_y"]) + float(obs["height"]) * 0.5 + 36.0
+						max_cave_wall_top = maxf(max_cave_wall_top, wall_top)
+				if max_cave_wall_top > -90000.0:
+					obstacle_climb = maxf(obstacle_climb, maxf(0.0, max_cave_wall_top - spawn_pos.y))
+					obstacle_descent = maxf(obstacle_descent, maxf(0.0, max_cave_wall_top - pad_y))
 
 	var hover_throttle: float = clampf((gravity * REF_MASS) / REF_MAX_THRUST_UP, 0.0, 1.0)
 	var hover_burn_per_sec: float = hover_throttle * REF_BURN_UP
 
+	var is_v2: bool = bool(level.get("is_v2_campaign", false))
+	var max_flight_sec: float = 220.0 if is_v2 else 125.0
 	var est_cruise_sec: float = dx / 22.0
 	var est_climb_sec: float = (dy_climb + obstacle_climb) / 14.0
 	var est_descent_sec: float = (dy_down + obstacle_descent) / 10.0
-	var est_flight_sec: float = clampf(est_cruise_sec + est_climb_sec + est_descent_sec, 18.0, 125.0)
+	var est_flight_sec: float = clampf(est_cruise_sec + est_climb_sec + est_descent_sec, 18.0, max_flight_sec)
 
 	var vertical_fuel: float = est_flight_sec * hover_burn_per_sec + obstacle_climb * 0.045
 	var lateral_fuel: float = (dx / 28.0) * REF_BURN_LAT
@@ -183,16 +196,55 @@ static func compute_initial_fuel(level: Dictionary) -> float:
 		reserve_factor = 1.75
 
 	var hazard_fuel: float = 0.0
-	if bool(level.get("is_v2_campaign", false)):
+	if is_v2:
 		var pad_angle: float = float(level.get("pad_angle_deg", 0.0))
 		if not is_equal_approx(pad_angle, 0.0):
 			hazard_fuel += 18.0
 		hazard_fuel += float(level.get("timed_doors", []).size()) * 6.0
 		hazard_fuel += float(level.get("gravity_zones", []).size()) * 10.0
 		hazard_fuel += float(level.get("turrets", []).size()) * 5.0
+		var cave_obs_count: int = 0
+		for obs in level.get("obstacles", []):
+			var okind: String = str(obs.get("gate_kind", "horizontal"))
+			if okind == "cave_roof" or okind == "cave_wall":
+				cave_obs_count += 1
+		hazard_fuel += float(cave_obs_count) * 7.5
 
+	var max_fuel_cap: float = MAX_INITIAL_FUEL_V2 if is_v2 else MAX_INITIAL_FUEL
 	var raw_fuel: float = (vertical_fuel + lateral_fuel + wind_fuel + hazard_fuel) * reserve_factor
-	return snappedf(clampf(raw_fuel, MIN_INITIAL_FUEL, MAX_INITIAL_FUEL), 0.5)
+	return snappedf(clampf(raw_fuel, MIN_INITIAL_FUEL, max_fuel_cap), 0.5)
+
+
+static func _sample_terrain_y(x: float, level: Dictionary) -> float:
+	var pad_x: float = float(level.get("pad_x", 0.0))
+	var pad_y: float = float(level.get("pad_y", 0.0))
+	var pad_w: float = float(level.get("pad_width", 120.0))
+	if is_equal_approx(float(level.get("pad_angle_deg", 0.0)), 0.0):
+		if x >= pad_x - pad_w * 0.5 and x <= pad_x + pad_w * 0.5:
+			return pad_y
+	if bool(level.get("starts_on_launch_pad", false)):
+		var lp_x: float = float(level.get("launch_pad_x", 0.0))
+		var lp_y: float = float(level.get("launch_pad_y", 0.0))
+		var lp_w: float = float(level.get("launch_pad_width", 0.0))
+		if x >= lp_x - lp_w * 0.5 and x <= lp_x + lp_w * 0.5:
+			return lp_y
+	var segments: Array = level.get("terrain_segments", [])
+	for seg in segments:
+		var poly: PackedVector2Array = seg
+		if poly.size() < 2:
+			continue
+		if x < poly[0].x or x > poly[poly.size() - 1].x:
+			continue
+		for i in range(poly.size() - 1):
+			var a: Vector2 = poly[i]
+			var b: Vector2 = poly[i + 1]
+			if x >= a.x and x <= b.x:
+				var span: float = b.x - a.x
+				if absf(span) < 1e-6:
+					return a.y
+				return lerpf(a.y, b.y, (x - a.x) / span)
+	var corridor: Dictionary = level.get("corridor", {})
+	return float(corridor.get("min_y", CORRIDOR_MIN_Y))
 
 
 static func validate_level_invariants(level: Dictionary) -> Dictionary:
@@ -269,6 +321,7 @@ static func validate_level_invariants(level: Dictionary) -> Dictionary:
 
 	# Verify obstacles do not intersect pads and preserve a navigable corridor.
 	var obstacles: Array = level.get("obstacles", [])
+	var has_gate_or_spire_obs: bool = false
 	for obs in obstacles:
 		var ox: float = float(obs["center_x"])
 		var oy: float = float(obs["center_y"])
@@ -278,19 +331,54 @@ static func validate_level_invariants(level: Dictionary) -> Dictionary:
 		var obs_r: float = ox + ow * 0.5
 		var obs_b: float = oy - oh * 0.5
 		var obs_t: float = oy + oh * 0.5
-		if obs_r > pad_left - 60.0 and obs_l < pad_right + 60.0:
-			errors.append("Obstacle '%s' encroaches on landing pad clearance." % str(obs["id"]))
-		if bool(level.get("starts_on_launch_pad", false)):
-			var lp_l: float = float(level["launch_pad_x"]) - float(level["launch_pad_width"]) * 0.5
-			var lp_r: float = float(level["launch_pad_x"]) + float(level["launch_pad_width"]) * 0.5
-			var lp_y_ref: float = float(level["launch_pad_y"])
-			var is_overhead_vgate: bool = str(obs.get("gate_kind", "horizontal")) == "vertical" and obs_b >= (lp_y_ref + 100.0)
-			if not is_overhead_vgate and obs_r > lp_l - 60.0 and obs_l < lp_r + 60.0:
-				errors.append("Obstacle '%s' encroaches on launch pad clearance." % str(obs["id"]))
+		var obs_kind: String = str(obs.get("gate_kind", "horizontal"))
+
 		if obs_b >= obs_t or obs_l >= obs_r:
 			errors.append("Obstacle '%s' has non-positive dimensions." % str(obs["id"]))
 
-	if not obstacles.is_empty():
+		if obs_kind == "pad_structure":
+			# Structural backing block behind directional wall/ceiling pads:
+			# must sit strictly behind the pad face (never protruding onto +pad_normal).
+			if is_equal_approx(pad_angle, 90.0):
+				if obs_r > pad_x - 2.0:
+					errors.append("Pad structure '%s' protrudes into 90 deg left-wall pad docking lane." % str(obs["id"]))
+			elif is_equal_approx(pad_angle, 270.0):
+				if obs_l < pad_x + 2.0:
+					errors.append("Pad structure '%s' protrudes into 270 deg right-wall pad docking lane." % str(obs["id"]))
+			elif is_equal_approx(pad_angle, 180.0):
+				if obs_b < pad_y + 2.0:
+					errors.append("Pad structure '%s' protrudes into 180 deg ceiling pad docking lane." % str(obs["id"]))
+			else:
+				errors.append("Pad structure '%s' is only allowed behind directional (90/180/270 deg) pads." % str(obs["id"]))
+		elif obs_kind == "cave_roof":
+			# Overhead cave ceiling slab: allowed to span horizontally when preserving vertical pad/launch clearance.
+			if obs_r > pad_left - 60.0 and obs_l < pad_right + 60.0:
+				var pad_top_ref: float = (pad_y + pad_width * 0.5) if is_wall_pad else pad_y
+				if is_ceiling_pad:
+					if obs_b < pad_y - 2.0:
+						errors.append("Cave roof '%s' blocks ceiling pad approach." % str(obs["id"]))
+				elif obs_b < pad_top_ref + CAVE_MIN_CLEARANCE:
+					errors.append("Cave roof '%s' encroaches vertically on landing pad clearance." % str(obs["id"]))
+			if bool(level.get("starts_on_launch_pad", false)):
+				var lp_l_cr: float = float(level["launch_pad_x"]) - float(level["launch_pad_width"]) * 0.5
+				var lp_r_cr: float = float(level["launch_pad_x"]) + float(level["launch_pad_width"]) * 0.5
+				var lp_y_cr: float = float(level["launch_pad_y"])
+				if obs_r > lp_l_cr - 60.0 and obs_l < lp_r_cr + 60.0 and obs_b < lp_y_cr + CAVE_MIN_CLEARANCE:
+					errors.append("Cave roof '%s' encroaches vertically on launch pad clearance." % str(obs["id"]))
+		else:
+			if obs_kind == "horizontal" or obs_kind == "vertical":
+				has_gate_or_spire_obs = true
+			if obs_r > pad_left - 60.0 and obs_l < pad_right + 60.0:
+				errors.append("Obstacle '%s' encroaches on landing pad clearance." % str(obs["id"]))
+			if bool(level.get("starts_on_launch_pad", false)):
+				var lp_l: float = float(level["launch_pad_x"]) - float(level["launch_pad_width"]) * 0.5
+				var lp_r: float = float(level["launch_pad_x"]) + float(level["launch_pad_width"]) * 0.5
+				var lp_y_ref: float = float(level["launch_pad_y"])
+				var is_overhead_vgate: bool = obs_kind == "vertical" and obs_b >= (lp_y_ref + 100.0)
+				if not is_overhead_vgate and obs_r > lp_l - 60.0 and obs_l < lp_r + 60.0:
+					errors.append("Obstacle '%s' encroaches on launch pad clearance." % str(obs["id"]))
+
+	if has_gate_or_spire_obs:
 		var meta: Dictionary = level.get("obstacle_meta", {})
 		var c_min_y: float = float(meta.get("corridor_min_y", 0.0))
 		var c_max_y: float = float(meta.get("corridor_max_y", 0.0))
@@ -380,11 +468,13 @@ static func validate_level_invariants(level: Dictionary) -> Dictionary:
 			if absf(t_pos.x - ox) <= ohw and absf(t_pos.y - oy) <= ohh:
 				errors.append("Turret '%s' overlaps obstacle '%s'." % [str(t.get("id", "")), str(obs.get("id", ""))])
 
+	var is_v2_lvl: bool = bool(level.get("is_v2_campaign", false))
+	var fuel_cap: float = MAX_INITIAL_FUEL_V2 if is_v2_lvl else MAX_INITIAL_FUEL
 	var init_fuel: float = float(level.get("initial_fuel", 0.0))
-	if init_fuel < MIN_INITIAL_FUEL or init_fuel > MAX_INITIAL_FUEL:
-		errors.append("Initial fuel %.1f is outside allowed range [%.1f, %.1f]." % [init_fuel, MIN_INITIAL_FUEL, MAX_INITIAL_FUEL])
+	if init_fuel < MIN_INITIAL_FUEL or init_fuel > fuel_cap:
+		errors.append("Initial fuel %.1f is outside allowed range [%.1f, %.1f]." % [init_fuel, MIN_INITIAL_FUEL, fuel_cap])
 
-	if bool(level.get("is_v2_campaign", false)):
+	if is_v2_lvl:
 		_validate_campaign_design_rules(level, errors)
 
 	return {
@@ -394,6 +484,11 @@ static func validate_level_invariants(level: Dictionary) -> Dictionary:
 
 
 static func _validate_campaign_design_rules(level: Dictionary, errors: Array[String]) -> void:
+	var corridor: Dictionary = level.get("corridor", {})
+	var c_min_x: float = float(corridor.get("min_x", CORRIDOR_MIN_X))
+	var c_max_x: float = float(corridor.get("max_x", CORRIDOR_MAX_X))
+	var c_min_y: float = float(corridor.get("min_y", CORRIDOR_MIN_Y))
+	var c_max_y: float = float(corridor.get("max_y", CORRIDOR_MAX_Y))
 	var pad_x: float = float(level.get("pad_x", 0.0))
 	var pad_y: float = float(level.get("pad_y", 0.0))
 	var pad_w: float = float(level.get("pad_width", 0.0))
@@ -411,9 +506,11 @@ static func _validate_campaign_design_rules(level: Dictionary, errors: Array[Str
 	var gravity_zones: Array = level.get("gravity_zones", [])
 	var turrets: Array = level.get("turrets", [])
 
-	# R1: Pad approach & anti-slide pocket
-	if is_wall and absf(pad_x) > 560.0:
-		errors.append("R1a: Wall pad X %.1f exceeds inward margin cap (+/-560)." % pad_x)
+	# R1: Pad approach & anti-slide pocket (corridor-relative margins)
+	if is_equal_approx(pad_ang, 90.0) and pad_x < c_min_x + 260.0:
+		errors.append("R1a: Left wall pad X %.1f violates corridor inward margin (min %.1f)." % [pad_x, c_min_x + 260.0])
+	elif is_equal_approx(pad_ang, 270.0) and pad_x > c_max_x - 260.0:
+		errors.append("R1a: Right wall pad X %.1f violates corridor inward margin (max %.1f)." % [pad_x, c_max_x - 260.0])
 	if wz_mode == WindModel.MODE_LOCALIZED and wz_type == "landing":
 		var wm = WindModel.new()
 		wm.configure(wz_mode, int(level.get("seed", 0)), str(level.get("level_id", "")), level)
@@ -423,6 +520,8 @@ static func _validate_campaign_design_rules(level: Dictionary, errors: Array[Str
 	for gz in gravity_zones:
 		var gmin: float = float(gz.get("min_x", 0.0))
 		var gmax: float = float(gz.get("max_x", 0.0))
+		if gmin < c_min_x or gmax > c_max_x:
+			errors.append("R3b: Gravity zone '%s' exceeds corridor X bounds [%.1f, %.1f]." % [str(gz.get("id", "")), c_min_x, c_max_x])
 		if is_equal_approx(pad_ang, 90.0) and gmin < pad_x + 180.0:
 			errors.append("R1c: Gravity zone '%s' encroaches on 90 deg wall pad clearance." % str(gz.get("id", "")))
 		elif is_equal_approx(pad_ang, 270.0) and gmax > pad_x - 180.0:
@@ -432,24 +531,71 @@ static func _validate_campaign_design_rules(level: Dictionary, errors: Array[Str
 		elif (not is_wall) and (not is_ceil) and (gmax > pad_x - pad_w * 0.5 - 70.0) and (gmin < pad_x + pad_w * 0.5 + 70.0):
 			errors.append("R1c: Gravity zone '%s' encroaches on floor pad approach." % str(gz.get("id", "")))
 
-	# R2: Gate staging & open-window margin
+	# R2: Gate staging, open-window margin & cave/structural clearance
+	# Filter pairwise horizontal-gate checks strictly to gate_kind == "horizontal".
+	var horiz_obs: Array[Dictionary] = []
+	for obs in obstacles:
+		var okind: String = str(obs.get("gate_kind", "horizontal"))
+		if okind == "horizontal":
+			horiz_obs.append(obs)
+		elif okind == "cave_roof":
+			var cx: float = float(obs["center_x"])
+			var cy: float = float(obs["center_y"])
+			var hw: float = float(obs["width"]) * 0.5
+			var hh: float = float(obs["height"]) * 0.5
+			var obs_b: float = cy - hh
+			var obs_t: float = cy + hh
+			if obs_t > c_max_y + 1.0:
+				errors.append("R2d: Cave roof '%s' top %.1f exceeds corridor ceiling %.1f." % [str(obs.get("id", "")), obs_t, c_max_y])
+			var max_terr: float = maxf(
+				_sample_terrain_y(cx - hw, level),
+				maxf(_sample_terrain_y(cx, level), _sample_terrain_y(cx + hw, level))
+			)
+			if (obs_b - max_terr) < CAVE_MIN_CLEARANCE:
+				errors.append("R2d: Cave roof '%s' vertical clearance %.1f above terrain is below %.1f minimum." % [str(obs.get("id", "")), obs_b - max_terr, CAVE_MIN_CLEARANCE])
+		elif okind == "cave_wall":
+			var cx: float = float(obs["center_x"])
+			var cy: float = float(obs["center_y"])
+			var hh: float = float(obs["height"]) * 0.5
+			var obs_b: float = cy - hh
+			var obs_t: float = cy + hh
+			var terr_y: float = _sample_terrain_y(cx, level)
+			var clear_above: float = c_max_y - obs_t
+			var clear_below: float = obs_b - terr_y
+			if maxf(clear_above, clear_below) < CAVE_MIN_CLEARANCE:
+				errors.append("R2d: Cave wall '%s' blocks vertical passage (above=%.1f, below=%.1f < %.1f)." % [str(obs.get("id", "")), clear_above, clear_below, CAVE_MIN_CLEARANCE])
+
 	var gate_xs: Array[float] = []
 	var gate_hws: Array[float] = []
-	for i in range(0, obstacles.size(), 2):
-		if i + 1 >= obstacles.size():
+	if horiz_obs.size() % 2 != 0:
+		errors.append("R2a: Horizontal gate obstacles must form complete lower/upper pairs (got %d)." % horiz_obs.size())
+	for i in range(0, horiz_obs.size(), 2):
+		if i + 1 >= horiz_obs.size():
 			break
-		var gx: float = float(obstacles[i]["center_x"])
-		var ghw: float = float(obstacles[i]["width"]) * 0.5
-		var gb: float = float(obstacles[i]["center_y"]) + float(obstacles[i]["height"]) * 0.5
-		var gt: float = float(obstacles[i + 1]["center_y"]) - float(obstacles[i + 1]["height"]) * 0.5
+		var a: Dictionary = horiz_obs[i]
+		var b: Dictionary = horiz_obs[i + 1]
+		var lower: Dictionary = a if float(a["center_y"]) <= float(b["center_y"]) else b
+		var upper: Dictionary = b if float(a["center_y"]) <= float(b["center_y"]) else a
+		var gx: float = float(lower["center_x"])
+		var ghw: float = float(lower["width"]) * 0.5
+		var gb: float = float(lower["center_y"]) + float(lower["height"]) * 0.5
+		var gt: float = float(upper["center_y"]) - float(upper["height"]) * 0.5
 		gate_xs.append(gx)
 		gate_hws.append(ghw)
 		if (gt - gb) < 155.0:
 			errors.append("R2c: Gate %d vertical aperture %.1f is below 155.0 minimum." % [i / 2 + 1, gt - gb])
 		if absf(gx - spawn.x) < 140.0:
 			errors.append("R2b: Gate %d is too close to spawn (%.1f < 140.0)." % [i / 2 + 1, absf(gx - spawn.x)])
-	if gate_xs.size() == 2 and absf(gate_xs[1] - gate_xs[0]) < 220.0:
-		errors.append("R2b: Sequential gates are too close (%.1f < 220.0)." % absf(gate_xs[1] - gate_xs[0]))
+
+	# Generalize sequential gate spacing check across any >= 2 sorted horizontal gates.
+	if gate_xs.size() >= 2:
+		var sorted_gxs: Array[float] = gate_xs.duplicate()
+		sorted_gxs.sort()
+		for k in range(sorted_gxs.size() - 1):
+			var gap_x: float = sorted_gxs[k + 1] - sorted_gxs[k]
+			if gap_x < 220.0:
+				errors.append("R2b: Sequential gates %d and %d are too close (%.1f < 220.0)." % [k + 1, k + 2, gap_x])
+
 	for d in timed_doors:
 		var dx: float = float(d.get("center_x", 0.0))
 		var matched: bool = false
@@ -458,7 +604,7 @@ static func _validate_campaign_design_rules(level: Dictionary, errors: Array[Str
 				matched = true
 				break
 		if not matched:
-			errors.append("R2a: Door '%s' has no matching obstacle gate." % str(d.get("id", "")))
+			errors.append("R2a: Door '%s' has no matching horizontal obstacle gate." % str(d.get("id", "")))
 		if str(d.get("mode", "timed")) == "timed":
 			var per: int = int(d.get("period_ticks", 0))
 			var op: int = int(d.get("open_duration_ticks", 0))
@@ -512,6 +658,8 @@ static func _validate_campaign_design_rules(level: Dictionary, errors: Array[Str
 		var ty: float = float(t["pos_y"])
 		var er: float = float(t.get("engage_range", 9999.0))
 		var cone: float = float(t.get("cone_half_deg", 81.0))
+		if tx <= c_min_x + 20.0 or tx >= c_max_x - 20.0 or ty <= c_min_y + 10.0 or ty >= c_max_y - 10.0:
+			errors.append("R4a: Turret '%s' at (%.1f, %.1f) is outside safe corridor bounds." % [str(t.get("id", "")), tx, ty])
 		if er > 480.0 or cone > 52.0 or int(t.get("interval_ticks", 0)) < 120 or float(t.get("projectile_damage", 99.0)) > 30.0:
 			errors.append("R4a: Turret '%s' violates local-sector cadence/range/damage bounds." % str(t.get("id", "")))
 		var d_dock: float = Vector2(tx, ty).distance_to(dock_pt)

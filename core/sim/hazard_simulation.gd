@@ -147,7 +147,8 @@ static func evaluate_directional_pad_contact(
 			fuel,
 			initial_fuel,
 			tick,
-			total_damage
+			total_damage,
+			Scoring.get_time_bonus_horizon(level)
 		)
 		return {
 			"contact": true,
@@ -527,6 +528,12 @@ static func step_turrets_and_projectiles(
 		if age > max_life or nx < min_x or nx > max_x or ny < min_y or ny > max_y:
 			continue
 
+		# Despawn if projectile hits static obstacles, closed timed doors, or terrain surface BEFORE lander check
+		if _point_hits_aabb_list(nx, ny, r, obstacles) or _point_hits_aabb_list(nx, ny, r, closed_doors):
+			continue
+		if (ny - r) <= _sample_terrain_height_at(nx, level):
+			continue
+
 		# Check hit against lander AABB expanded by projectile radius
 		if (
 			nx >= (aero_pos.x - lander_half_w - r)
@@ -536,12 +543,6 @@ static func step_turrets_and_projectiles(
 		):
 			damage_dealt += float(proj["damage"])
 			hit_count += 1
-			continue
-
-		# Despawn if projectile hits static obstacles, closed timed doors, or terrain surface
-		if _point_hits_aabb_list(nx, ny, r, obstacles) or _point_hits_aabb_list(nx, ny, r, closed_doors):
-			continue
-		if (ny - r) <= _sample_terrain_height_at(nx, level):
 			continue
 
 		proj["x"] = nx

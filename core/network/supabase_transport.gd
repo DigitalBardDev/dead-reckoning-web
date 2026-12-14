@@ -171,6 +171,7 @@ class AsyncHttpTransport extends BaseTransport:
 			}
 
 		var http_req := HTTPRequest.new()
+		http_req.accept_gzip = false
 		http_req.timeout = timeout_sec
 		parent_node.add_child(http_req)
 

@@ -108,6 +108,13 @@ func save_store() -> bool:
 
 
 func record_run(summary: Dictionary, verification: Dictionary = {}) -> Dictionary:
+	if bool(summary.get("is_sandbox", false)):
+		return {
+			"recorded": false,
+			"sandbox_blocked": true,
+			"is_new_level_best": false,
+			"is_new_seed_best": false,
+		}
 	var status: String = str(summary.get("status", ""))
 	if status != Scoring.STATUS_LANDED:
 		return {

@@ -24,6 +24,7 @@ func run_all() -> Dictionary:
 	_run_test("hybrid_credit_spending_equip_and_persistence", Callable(self, "_test_hybrid_credit_spending_equip_and_persistence"))
 	_run_test("idempotent_milestone_rewards_and_live_sim_settlement", Callable(self, "_test_idempotent_milestone_rewards_and_live_sim_settlement"))
 	_run_test("directional_pad_touchdown_metrics_medal_and_breakdown_parity", Callable(self, "_test_directional_pad_touchdown_metrics_medal_and_breakdown_parity"))
+	_run_test("scaled_medal_thresholds_and_silver_rough_landing_tolerance", Callable(self, "_test_scaled_medal_thresholds_and_silver_rough_landing_tolerance"))
 
 	return {
 		"tests_run": _tests_run,
@@ -143,24 +144,24 @@ func _test_medal_thresholds_manual_and_autopilot_boundaries() -> void:
 	)
 	_assert_eq(str(gold_auto["medal"]), MedalEvaluator.MEDAL_GOLD, "Clean efficient autopilot run with wrapped 360 deg angle should earn Gold")
 
-	# Manual thresholds: 0.50 fuel and 1400 ticks earns Manual Gold even though autopilot requires 0.60 fuel and <=1200 ticks
+	# Manual thresholds: 0.42 fuel and 2800 ticks earns Manual Gold even though autopilot requires 0.45 fuel and <=2520 ticks
 	var manual_gold: Dictionary = MedalEvaluator.evaluate_run(
-		_make_run_summary("E01", "manual", Scoring.STATUS_LANDED, 52.0, 100.0, 0.0, 1400, 0.5, -1.0, 2.0, 20.0, 0.0),
+		_make_run_summary("E01", "manual", Scoring.STATUS_LANDED, 42.0, 100.0, 0.0, 2800, 0.5, -1.0, 2.0, 20.0, 0.0),
 		level_cfg
 	)
 	_assert_eq(str(manual_gold["medal"]), MedalEvaluator.MEDAL_GOLD, "Manual run within manual Gold bounds should earn Gold")
 
-	# Manual Silver vs Bronze boundary (0.31 fuel clean -> Silver; 0.28 fuel -> Bronze)
+	# Manual Silver vs Bronze boundary (0.26 fuel clean -> Silver; 0.22 fuel -> Bronze)
 	var manual_silver: Dictionary = MedalEvaluator.evaluate_run(
-		_make_run_summary("E01", "manual", Scoring.STATUS_LANDED, 31.0, 100.0, 5.0, 1700, 1.0, -2.0, 3.0, 25.0, 0.0),
+		_make_run_summary("E01", "manual", Scoring.STATUS_LANDED, 26.0, 100.0, 5.0, 3200, 1.0, -2.0, 3.0, 25.0, 0.0),
 		level_cfg
 	)
 	var manual_bronze: Dictionary = MedalEvaluator.evaluate_run(
-		_make_run_summary("E01", "manual", Scoring.STATUS_LANDED, 28.0, 100.0, 5.0, 1700, 1.0, -2.0, 3.0, 25.0, 0.0),
+		_make_run_summary("E01", "manual", Scoring.STATUS_LANDED, 22.0, 100.0, 5.0, 3200, 1.0, -2.0, 3.0, 25.0, 0.0),
 		level_cfg
 	)
-	_assert_eq(str(manual_silver["medal"]), MedalEvaluator.MEDAL_SILVER, "Manual 31% fuel should earn Silver on E01")
-	_assert_eq(str(manual_bronze["medal"]), MedalEvaluator.MEDAL_BRONZE, "Manual 28% fuel should earn Bronze on E01")
+	_assert_eq(str(manual_silver["medal"]), MedalEvaluator.MEDAL_SILVER, "Manual 26% fuel should earn Silver on E01")
+	_assert_eq(str(manual_bronze["medal"]), MedalEvaluator.MEDAL_BRONZE, "Manual 22% fuel should earn Bronze on E01")
 
 
 func _test_secondary_objectives_two_per_level_both_modes() -> void:
@@ -174,16 +175,16 @@ func _test_secondary_objectives_two_per_level_both_modes() -> void:
 			_assert_true(str(auto_objs[0]["id"]) != str(auto_objs[1]["id"]), "%s autopilot objective IDs must be distinct" % lid)
 
 	# Assert: Medium tier 'efficiency' objective checks gas in autopilot and ticks in manual (no free manual pass)
-	var med_cfg: Dictionary = {"level_id": "M02", "safe_vx": 2.5, "safe_vy": 4.5, "safe_angle": 8.0, "pad_width": 130.0}
+	var med_cfg: Dictionary = {"level_id": "M02", "safe_vx": 2.5, "safe_vy": 4.5, "safe_angle": 8.0, "pad_width": 130.0, "max_ticks": 8400}
 	var man_slow: Dictionary = MedalEvaluator.evaluate_run(
-		_make_run_summary("M02", "manual", Scoring.STATUS_LANDED, 60.0, 100.0, 0.0, 1700, 0.4, -1.0, 1.0, 5.0, 0.0),
+		_make_run_summary("M02", "manual", Scoring.STATUS_LANDED, 60.0, 100.0, 0.0, 4200, 0.4, -1.0, 1.0, 5.0, 0.0),
 		med_cfg
 	)
 	_assert_true("soft_touchdown" in man_slow["completed_secondary_ids"], "Slow clean manual M02 should complete soft_touchdown")
 	_assert_true(not ("efficiency" in man_slow["completed_secondary_ids"]), "Slow manual M02 must NOT get a free pass on efficiency objective")
 
 	var man_fast: Dictionary = MedalEvaluator.evaluate_run(
-		_make_run_summary("M02", "manual", Scoring.STATUS_LANDED, 60.0, 100.0, 0.0, 1200, 0.4, -1.0, 1.0, 5.0, 0.0),
+		_make_run_summary("M02", "manual", Scoring.STATUS_LANDED, 60.0, 100.0, 0.0, 3600, 0.4, -1.0, 1.0, 5.0, 0.0),
 		med_cfg
 	)
 	_assert_eq(man_fast["completed_secondary_ids"].size(), 2, "Fast clean manual M02 should complete both secondary objectives")
@@ -229,17 +230,17 @@ func _test_blueprint_gates_level_and_medal_prerequisites() -> void:
 	var easy_cfg: Dictionary = {"safe_vx": 3.0, "safe_vy": 5.0, "safe_angle": 8.0, "pad_width": 160.0}
 	ProgressionEconomy.process_completed_run(
 		save,
-		_make_run_summary("E01", "autopilot", Scoring.STATUS_LANDED, 50.0, 100.0, 0.0, 1300, 0.5, -1.0, 1.0, 5.0, 180.0),
+		_make_run_summary("E01", "autopilot", Scoring.STATUS_LANDED, 36.0, 100.0, 0.0, 2900, 0.5, -1.0, 1.0, 5.0, 180.0),
 		easy_cfg, {}, "", false
 	)
 	ProgressionEconomy.process_completed_run(
 		save,
-		_make_run_summary("E02", "manual", Scoring.STATUS_LANDED, 40.0, 100.0, 0.0, 1600, 0.5, -1.0, 1.0, 5.0, 0.0),
+		_make_run_summary("E02", "manual", Scoring.STATUS_LANDED, 30.0, 100.0, 0.0, 3400, 0.5, -1.0, 1.0, 5.0, 0.0),
 		easy_cfg, {}, "", false
 	)
 	var e03_settle: Dictionary = ProgressionEconomy.process_completed_run(
 		save,
-		_make_run_summary("E03", "autopilot", Scoring.STATUS_LANDED, 50.0, 100.0, 0.0, 1300, 0.5, -1.0, 1.0, 5.0, 180.0),
+		_make_run_summary("E03", "autopilot", Scoring.STATUS_LANDED, 36.0, 100.0, 0.0, 2900, 0.5, -1.0, 1.0, 5.0, 180.0),
 		easy_cfg, {}, "", false
 	)
 	_assert_true(CapabilityCatalog.CAP_WIND_GRAV_PROBE in e03_settle["newly_unlocked_blueprints"], "Clearing E03 must unlock wind_grav_probe blueprint")
@@ -381,7 +382,7 @@ func _test_idempotent_milestone_rewards_and_live_sim_settlement() -> void:
 	# 3) Upgrade E01 to Silver + soft_touchdown (fails fuel_reserve): grants ONLY Silver (35) + soft_touchdown (25) = 60
 	var run3: Dictionary = ProgressionEconomy.process_completed_run(
 		save,
-		_make_run_summary("E01", "autopilot", Scoring.STATUS_LANDED, 45.0, 100.0, 0.0, 1300, 0.4, -1.0, 1.0, 5.0, 180.0),
+		_make_run_summary("E01", "autopilot", Scoring.STATUS_LANDED, 36.0, 100.0, 0.0, 2700, 0.4, -1.0, 1.0, 5.0, 180.0),
 		easy_cfg, {}, "", false
 	)
 	_assert_eq(str(run3["medal"]), MedalEvaluator.MEDAL_SILVER, "Run3 should earn Silver")
@@ -488,7 +489,8 @@ func _test_directional_pad_touchdown_metrics_medal_and_breakdown_parity() -> voi
 			float(summary["fuel"]),
 			float(summary["initial_fuel"]),
 			int(summary["tick"]),
-			float(summary["hull_damage"])
+			float(summary["hull_damage"]),
+			Scoring.get_time_bonus_horizon(sim.level)
 		)
 		_assert_eq(int(bd["final_score"]), int(summary["score"]), "%s score breakdown final_score must match authoritative score" % lid)
 
@@ -541,3 +543,41 @@ func _test_directional_pad_touchdown_metrics_medal_and_breakdown_parity() -> voi
 	var off_sum: Dictionary = sim_off.get_summary()
 	var off_eval: Dictionary = MedalEvaluator.evaluate_run(off_sum, sim_off.level)
 	_assert_true(not ("bullseye" in off_eval["completed_secondary_ids"]), "H01 30% tangent-offset wall landing must FAIL 20% bullseye")
+
+
+func _test_scaled_medal_thresholds_and_silver_rough_landing_tolerance() -> void:
+	# 1. gold_max_ticks scales from level_config.max_ticks & secondary manual_max_ticks >= manual gold_max_ticks across all 25 levels
+	for lid in ProgressionEconomy.CAMPAIGN_LEVEL_ORDER:
+		var lvl: Dictionary = LevelDefinitions.get_level(lid, -1)
+		var auto_th: Dictionary = MedalEvaluator.get_medal_thresholds(lid, "autopilot", lvl)
+		var man_th: Dictionary = MedalEvaluator.get_medal_thresholds(lid, "manual", lvl)
+		var max_ticks: int = int(lvl.get("max_ticks", 7200))
+		_assert_true(int(auto_th["gold_max_ticks"]) >= int(floor(float(max_ticks) * 0.34)), "%s autopilot gold_max_ticks must scale with max_ticks" % lid)
+		_assert_true(int(man_th["gold_max_ticks"]) > int(auto_th["gold_max_ticks"]), "%s manual gold_max_ticks must exceed autopilot gold_max_ticks" % lid)
+		var man_objs: Array[Dictionary] = MedalEvaluator.get_secondary_objectives(lid, "manual", lvl)
+		for obj in man_objs:
+			if str(obj.get("type", "")) == "efficiency":
+				var obj_ticks: int = int(obj["params"].get("manual_max_ticks", 0))
+				_assert_true(obj_ticks >= int(man_th["gold_max_ticks"]), "%s efficiency manual_max_ticks (%d) must be >= manual gold_max_ticks (%d)" % [lid, obj_ticks, int(man_th["gold_max_ticks"])])
+
+	# 2. Silver rough-landing tolerance: on Easy (silver_max_damage=10.0), slightly exceeding safe_vy with hull_damage<=10 earns Silver (not Bronze) and still blocks Gold
+	var e01_cfg: Dictionary = LevelDefinitions.get_level("E01", 101)
+	var rough_easy: Dictionary = MedalEvaluator.evaluate_run(
+		_make_run_summary("E01", "manual", Scoring.STATUS_LANDED, 60.0, 100.0, 4.5, 1800, 0.5, -5.3, 1.0, 5.0, 0.0),
+		e01_cfg
+	)
+	_assert_eq(str(rough_easy["medal"]), MedalEvaluator.MEDAL_SILVER, "Easy rough landing with 4.5 damage (<=10) and |vy|=5.3 should earn Silver")
+
+	# On Hard (silver_max_damage=0.0), exceeding safe_vy must still block Silver -> Bronze
+	var h01_cfg: Dictionary = LevelDefinitions.get_level("H01", 301)
+	var rough_hard: Dictionary = MedalEvaluator.evaluate_run(
+		_make_run_summary("H01", "manual", Scoring.STATUS_LANDED, 60.0, 100.0, 0.0, 1800, 0.5, -float(h01_cfg["safe_vy"]) - 0.5, 1.0, 5.0, 0.0),
+		h01_cfg
+	)
+	_assert_eq(str(rough_hard["medal"]), MedalEvaluator.MEDAL_BRONZE, "Hard landing exceeding safe_vy must still block Silver")
+
+	# 3. v2 time bonus horizon scales with max_ticks * 0.5 while v1 stays fixed at 3600
+	var ex05_cfg: Dictionary = LevelDefinitions.get_level("EX05", 505)
+	var l1_cfg: Dictionary = LevelDefinitions.get_level("calibration", 1001)
+	_assert_near(Scoring.get_time_bonus_horizon(l1_cfg), 3600.0, 1e-6, "v1 time bonus horizon must stay fixed at 3600")
+	_assert_near(Scoring.get_time_bonus_horizon(ex05_cfg), maxf(3600.0, float(ex05_cfg["max_ticks"]) * 0.5), 1e-6, "v2 time bonus horizon must scale to max(3600, max_ticks * 0.5)")

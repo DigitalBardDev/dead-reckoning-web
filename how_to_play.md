@@ -1,4 +1,4 @@
-# Dead Reckoning (v2) — How to Play
+# Autopilot.script (v2) — How to Play
 
 Dead Reckoning is a deterministic 60 Hz 2D lander game where you pilot a spacecraft manually or program an onboard autopilot script to navigate 25 campaign levels (`E01`–`EX05`) featuring crosswinds, blast doors, non-standard gravity pockets, directional wall/ceiling pads, and auto-turrets.
 
@@ -33,7 +33,7 @@ Use the left control pane (toggle visibility anytime with **`◀ Editor` / `▶ 
 ### The 60 Hz Loop & Tick Budget
 - Physics and script execution advance in lockstep at a fixed **60 Hz** (`dt = 1.0 / 60.0 ≈ 0.016667 s` per integer `tick`, starting at `tick = 0`).
 - Playback speed buttons (**1x**, **2x**, **4x**) only change visual playback speed; simulation math, `tick` counts, fuel burn, and `run_hash` digests remain identical.
-- Every campaign level enforces a **7,200-tick (`120.0 s`) timeout** and a spatial flight corridor (`x` in `[-900, 900]`, `y` in `[-120, 840]` on v2 levels). Exceeding `7,200` ticks or leaving the corridor ends the run immediately with status `ABORTED` (`score = 0`).
+- Every campaign level enforces a per-level **tick timeout (`7,200`–`10,800` ticks / `120`–`180 s`, scaled with corridor length)** and a dynamic tier-scaled spatial flight corridor (from `2,000 × 840` on `E01` up to `3,300 × 1,040` on `EX05`, with `y >= -120`). Upon Launch, the camera smoothly switches from full-level overview to a follow-cam with an on-screen directional pad indicator arrow whenever the landing pad lies off-screen. Exceeding `max_ticks` or leaving the corridor ends the run immediately with status `ABORTED` (`score = 0`).
 - Faster completions earn more Time Bonus points (scaled linearly against a `3,600`-tick / `60.0 s` bonus horizon) and help meet Gold medal and secondary objective tick targets.
 
 ---
@@ -158,7 +158,7 @@ All **60** read-only telemetry variables are `float`s updated before each tick. 
 | `vx`, `vy` | `m/s` | World linear velocity (`vx > 0` right, `vy > 0` climbing, `vy < 0` descending). |
 | `angle` | `deg` `(-180, 180]` | Hull attitude angle (`0.0` upright `+Y`, `+90.0` nose right, `-90.0` nose left, `180.0` inverted). |
 | `angular_vel` | `deg/s` | Angular velocity (`> 0` clockwise, `< 0` counter-clockwise). |
-| `fuel` | fuel units | Remaining propellant (`80.0`–`320.0` initial budget depending on level). |
+| `fuel` | fuel units | Remaining propellant (`80.0`–`600.0` dynamic initial budget scaled by corridor length, gravity, terrain/cave routing, wind, and hazards). |
 | `hull_damage` | `%` `[0, 100)` | Accumulated hull damage (`>= 100.0` destroys the craft). |
 | `altitude` | `px` `[0, 2000]` | Straight-down (`-Y`) distance from the lander's bottom (`pos_y - 18.0`) to terrain, pad, obstacle, or closed door. |
 | `pad_x`, `pad_y` | `px` | Center coordinates of the target landing pad. |
@@ -224,7 +224,7 @@ Scans active turret projectiles within `1000.0` units, prioritizing closing coll
 
 ### Touchdown Rules, Directional Pads & Composite Score
 - **Footprint & Approach Side:** Your landing gear must contact the front face of the pad with the hull's `±16.0` half-width completely inside the pad span (`|tangent_offset| <= pad_width * 0.5 - 16.0`). Straddling a pad edge counts as an off-pad impact and bounces.
-- **Launch-Pad Liftoff Guard:** On launch-pad levels (`M03`–`M05`, `H04`–`H05`, `XH03`–`XH05`, `EX01`–`EX05`), you start resting on a launch deck (`ON_LAUNCH_PAD`). Touchdown scoring is armed only after climbing `>= 24.0` units above the deck or exiting its horizontal footprint (`CLEARED`).
+- **Launch-Pad Liftoff Guard:** `21` of the `25` campaign levels (`E02`, `E04`–`E05`, `M01`–`M05`, `H02`–`H05`, `XH02`–`XH05`, `EX01`–`EX05`) start resting on a launch deck (`ON_LAUNCH_PAD`); only `E01`, `E03`, `H01`, and `XH01` use aerial-drop starts. Touchdown scoring is armed only after climbing `>= 24.0` units above the deck or exiting its horizontal footprint (`CLEARED`).
 - **Pad-Relative Touchdown Tolerances:** On any pad orientation (`0°`, `90°`, `180°`, `-90°`), velocity is projected onto the pad tangent (`v_tangent`) and pad normal (`v_normal`), and tilt error is measured relative to the pad (`rel_angle = wrap(angle - pad_angle)`):
   - Zero touchdown damage requires `|v_tangent| <= safe_vx`, `|v_normal| <= safe_vy`, and `|rel_angle| <= safe_angle`.
   - Exceeding tolerances adds `(|v_tangent| - safe_vx) * 12.0 + (|v_normal| - safe_vy) * 15.0 + (|rel_angle| - safe_angle) * 4.0` to `hull_damage`. If total `hull_damage < 100.0`, the run still counts as `LANDED` (`ROUGH LANDING`); reaching `100.0` destroys the craft (`DESTROYED`, `score = 0`).
@@ -235,7 +235,7 @@ Scans active turret projectiles within `1000.0` units, prioritizing closing coll
   - **Hull Damage Penalty:** `-3.0` pts per `1%` of `hull_damage` (floored at `100` pts for any surviving landing).
 
 ### Hazards
-- **Terrain, Obstacles & Closed Blast Doors:** Off-pad impacts deal `impact_speed * 10.0` hull damage (with a `10`-tick bounce cooldown) and bounce the craft away at `35%` normal / `80%` tangential speed.
+- **Terrain, Caves, Obstacles & Closed Blast Doors:** High-relief terrain (`rolling`, `canyon`, `mesa`, `alpine`), overhead cave overhangs (`E04+`), interior canyon baffle walls (`E05+`), enclosed vaults (`M05+`), structural backing behind directional wall/ceiling pads, and closed blast doors all act as solid colliders. Off-pad impacts deal `impact_speed * 10.0` hull damage (with a `10`-tick bounce cooldown) and bounce the craft away at `35%` normal / `80%` tangential speed. Use `lidar_up`, `lidar_down`, `lidar_left`, and `lidar_right` to route safely beneath overhangs and over interior canyon baffles.
 - **Timed & Switch Blast Doors (`M02+`):** Timed doors cycle open/closed deterministically by `tick` (`>= 50%` open duty cycle, `>= 2.75 s` open window). Switch doors (`M02`) stay closed until your hull overlaps the upstream circular trigger ring (`radius >= 54 px`).
 - **Gravity Zones (`XH01+`):** Color-coded spatial regions add `(gx, gy)` acceleration offsets—**High-G** (extra downward pull), **Sideways** (horizontal pull), or **Inverted** (net upward pull). All landing pads maintain a calm gravity-free and landing-wind-sheltered docking pocket.
 - **Auto-Turrets (`XH03+`):** Sector-limited turrets track your craft at a bounded turn rate and fire deterministic projectiles (`<= 30` hull damage per hit). Projectiles despawn on corridor walls, terrain, static obstacles, and closed doors, and turrets never cover the pad's `36 px` final docking point.

@@ -30,8 +30,15 @@ var _lb_modal: PanelContainer
 var _lb_header: Label
 var _lb_handle_input: LineEdit
 var _lb_metric_select: OptionButton
+var _lb_save_handle_btn: Button
+var _lb_refresh_btn: Button
+var _lb_submit_btn: Button
 var _lb_status_label: Label
 var _lb_results_text: TextEdit
+var _lb_busy: bool = false
+var _lb_request_seq: int = 0
+
+const COLOR_FEEDBACK_OK: Color = Color(0.76, 0.92, 0.84, 1.0)
 
 const LB_METRICS: PackedStringArray = [
 	SupabaseLeaderboardClient.METRIC_SCORE,
@@ -96,11 +103,44 @@ func open_upgrades() -> void:
 	_upgrades_modal.visible = true
 
 
+func is_lb_busy() -> bool:
+	return _lb_busy
+
+
+func _set_lb_busy(busy: bool) -> void:
+	_lb_busy = busy
+	if _lb_save_handle_btn != null:
+		_lb_save_handle_btn.disabled = busy
+	if _lb_refresh_btn != null:
+		_lb_refresh_btn.disabled = busy
+	if _lb_submit_btn != null:
+		_lb_submit_btn.disabled = busy
+
+
+func _set_lb_status(msg: String, is_error: bool = false, is_warn: bool = false) -> void:
+	if _lb_status_label == null:
+		return
+	_lb_status_label.text = msg
+	if is_error:
+		_lb_status_label.modulate = UiTheme.TEXT_DANGER
+	elif is_warn:
+		_lb_status_label.modulate = UiTheme.TEXT_WARN
+	else:
+		_lb_status_label.modulate = COLOR_FEEDBACK_OK
+
+
+func _set_save_feedback(msg: String, is_error: bool = false) -> void:
+	if _save_feedback == null:
+		return
+	_save_feedback.text = msg
+	_save_feedback.modulate = UiTheme.TEXT_DANGER if is_error else COLOR_FEEDBACK_OK
+
+
 func open_save_json() -> void:
 	close_all()
 	update_layout()
 	_save_text.text = _save_v2.export_save_json()
-	_save_feedback.text = "Ready to copy or paste save_v2 JSON."
+	_set_save_feedback("Ready to copy or paste save_v2 JSON.", false)
 	_save_modal.visible = true
 
 
@@ -111,12 +151,10 @@ func open_leaderboard() -> void:
 	_lb_header.text = "Leaderboard — %s (%s)" % [str(ctx.get("level_id", "E01")), str(ctx.get("mode", "autopilot")).to_upper()]
 	if _lb_handle_input.text.strip_edges().is_empty():
 		_lb_handle_input.text = _save_v2.get_player_handle()
-	if bool(ctx.get("sandbox_unlock_active", false)):
-		_lb_status_label.text = "Sandbox unlock active: leaderboard submissions are disabled."
-		_lb_status_label.modulate = UiTheme.TEXT_WARN
+	if bool(ctx.get("sandbox_unlock_active", false)) or bool(ctx.get("unlock_all_sensors_for_testing", false)):
+		_set_lb_status("Sandbox unlock active: leaderboard submissions are disabled.", false, true)
 	else:
-		_lb_status_label.text = "Click Refresh to fetch verified runs or Submit Last Run."
-		_lb_status_label.modulate = Color(0.76, 0.92, 0.84, 1.0)
+		_set_lb_status("Click Refresh to fetch verified runs or Submit Last Run.", false, false)
 	_lb_modal.visible = true
 
 
@@ -297,13 +335,11 @@ func export_save_json_text() -> String:
 func import_save_json_text(raw_json: String) -> Dictionary:
 	var res: Dictionary = _save_v2.import_save_json(raw_json, true)
 	if bool(res.get("ok", false)):
-		if _save_feedback != null:
-			_save_feedback.text = "Save JSON imported cleanly (Credits=%d, Mask=%d)." % [_save_v2.get_credits(), _save_v2.get_capability_mask()]
+		_set_save_feedback("Save JSON imported cleanly (Credits=%d, Mask=%d)." % [_save_v2.get_credits(), _save_v2.get_capability_mask()], false)
 		_on_console.call("[SAVE_V2] Imported save JSON (Credits=%d, Mask=%d)." % [_save_v2.get_credits(), _save_v2.get_capability_mask()])
 		_on_state_changed.call()
 	else:
-		if _save_feedback != null:
-			_save_feedback.text = "Import failed: %s" % str(res.get("error", "Invalid JSON."))
+		_set_save_feedback("Import failed: %s" % str(res.get("error", "Invalid JSON.")), true)
 		_on_console.call("[SAVE_V2] Import failed: %s" % str(res.get("error", "Invalid JSON.")))
 	return res
 
@@ -359,15 +395,13 @@ func ensure_leaderboard_profile_async(raw_handle: String = "") -> Dictionary:
 
 func _apply_fetch_leaderboard_ui(res: Dictionary, lid: String, mode_id: String, chosen_metric: String) -> Dictionary:
 	if not bool(res.get("ok", false)):
-		if _lb_status_label != null:
-			_lb_status_label.text = "Fetch failed: %s" % str(res.get("error", "network error"))
+		_set_lb_status("Fetch failed: %s" % str(res.get("error", "network error")), true)
 		if _lb_results_text != null:
 			_lb_results_text.text = ""
 		return res
 
 	var runs: Array = res.get("runs", [])
-	if _lb_status_label != null:
-		_lb_status_label.text = "Verified runs (%s | %s | %s): %d" % [lid, mode_id, chosen_metric, runs.size()]
+	_set_lb_status("Verified runs (%s | %s | %s): %d" % [lid, mode_id, chosen_metric, runs.size()], false)
 	if _lb_results_text != null:
 		if runs.is_empty():
 			_lb_results_text.text = "No verified runs recorded yet for %s (%s)." % [lid, mode_id]
@@ -398,21 +432,33 @@ func fetch_leaderboard(metric: String = "") -> Dictionary:
 
 
 func fetch_leaderboard_async(metric: String = "") -> Dictionary:
+	if _lb_busy:
+		return {"ok": false, "busy": true, "error": "Leaderboard request already in progress."}
 	var ctx: Dictionary = _get_context.call()
 	var lid: String = str(ctx.get("level_id", "E01"))
 	var mode_id: String = str(ctx.get("mode", "autopilot"))
 	var chosen_metric: String = metric if not metric.is_empty() else LB_METRICS[maxi(0, _lb_metric_select.selected)]
-	if _lb_status_label != null:
-		_lb_status_label.text = "Fetching verified runs..."
+	_lb_request_seq += 1
+	var req_seq: int = _lb_request_seq
+	_set_lb_busy(true)
+	_set_lb_status("Fetching verified runs...", false)
 	var res: Dictionary = await _lb_client.fetch_top_runs_async(lid, mode_id, chosen_metric, 25)
-	return _apply_fetch_leaderboard_ui(res, lid, mode_id, chosen_metric)
+	if req_seq == _lb_request_seq:
+		_set_lb_busy(false)
+		return _apply_fetch_leaderboard_ui(res, lid, mode_id, chosen_metric)
+	return res
 
 
 func _validate_submission_preconditions(ctx: Dictionary) -> Dictionary:
-	if bool(ctx.get("sandbox_unlock_active", false)):
-		return {"ok": false, "error": "Leaderboard submissions are blocked while sandbox unlock mode is active."}
 	var summary: Dictionary = ctx.get("last_summary", {})
 	var replay: Dictionary = ctx.get("last_pb_replay", {})
+	if (
+		bool(ctx.get("sandbox_unlock_active", false))
+		or bool(ctx.get("unlock_all_sensors_for_testing", false))
+		or bool(summary.get("is_sandbox", false))
+		or bool(replay.get("is_sandbox", false))
+	):
+		return {"ok": false, "error": "Leaderboard submissions are blocked for sandbox runs."}
 	if summary.is_empty() or replay.is_empty():
 		return {"ok": false, "error": "Complete a run before submitting to the leaderboard."}
 	var status_str: String = str(summary.get("status", "")).strip_edges().to_upper()
@@ -424,14 +470,12 @@ func _validate_submission_preconditions(ctx: Dictionary) -> Dictionary:
 func _apply_submit_ui(sub_res: Dictionary, summary: Dictionary) -> Dictionary:
 	if bool(sub_res.get("ok", false)):
 		var run_id: String = str(sub_res["run"].get("id", ""))
-		if _lb_status_label != null:
-			_lb_status_label.text = "Submitted pending run (%s). Awaiting replay verification." % run_id.substr(0, 8)
+		_set_lb_status("Submitted pending run (%s). Awaiting replay verification." % run_id.substr(0, 8), false)
 		_on_console.call("[LEADERBOARD] Submitted pending run %s for %s (%s)." % [
 			run_id, str(summary.get("level_id", "")), str(summary.get("mode", ""))
 		])
 	else:
-		if _lb_status_label != null:
-			_lb_status_label.text = "Submit failed: %s" % str(sub_res.get("error", ""))
+		_set_lb_status("Submit failed: %s" % str(sub_res.get("error", "")), true)
 		_on_console.call("[LEADERBOARD] Submit failed: %s" % str(sub_res.get("error", "")))
 	return sub_res
 
@@ -440,16 +484,14 @@ func submit_last_run(raw_handle: String = "") -> Dictionary:
 	var ctx: Dictionary = _get_context.call()
 	var pre: Dictionary = _validate_submission_preconditions(ctx)
 	if not bool(pre.get("ok", false)):
-		if _lb_status_label != null:
-			_lb_status_label.text = str(pre["error"])
+		_set_lb_status(str(pre["error"]), true)
 		return pre
 	var summary: Dictionary = pre["summary"]
 	var replay: Dictionary = pre["replay"]
 
 	var prof_res: Dictionary = ensure_leaderboard_profile(raw_handle)
 	if not bool(prof_res.get("ok", false)):
-		if _lb_status_label != null:
-			_lb_status_label.text = "Profile/auth error: %s" % str(prof_res.get("error", ""))
+		_set_lb_status("Profile/auth error: %s" % str(prof_res.get("error", "")), true)
 		return prof_res
 
 	var session: Dictionary = _lb_client.get_session()
@@ -460,8 +502,7 @@ func submit_last_run(raw_handle: String = "") -> Dictionary:
 		str(session.get("user_id", ""))
 	)
 	if not bool(built.get("ok", false)):
-		if _lb_status_label != null:
-			_lb_status_label.text = "Submission error: %s" % str(built.get("error", ""))
+		_set_lb_status("Submission error: %s" % str(built.get("error", "")), true)
 		return built
 
 	var sub_res: Dictionary = _lb_client.submit_pending_run(built["payload"])
@@ -469,21 +510,26 @@ func submit_last_run(raw_handle: String = "") -> Dictionary:
 
 
 func submit_last_run_async(raw_handle: String = "") -> Dictionary:
+	if _lb_busy:
+		return {"ok": false, "busy": true, "error": "Leaderboard request already in progress."}
 	var ctx: Dictionary = _get_context.call()
 	var pre: Dictionary = _validate_submission_preconditions(ctx)
 	if not bool(pre.get("ok", false)):
-		if _lb_status_label != null:
-			_lb_status_label.text = str(pre["error"])
+		_set_lb_status(str(pre["error"]), true)
 		return pre
 	var summary: Dictionary = pre["summary"]
 	var replay: Dictionary = pre["replay"]
 
-	if _lb_status_label != null:
-		_lb_status_label.text = "Submitting run..."
+	_lb_request_seq += 1
+	var req_seq: int = _lb_request_seq
+	_set_lb_busy(true)
+	_set_lb_status("Submitting run...", false)
 	var prof_res: Dictionary = await ensure_leaderboard_profile_async(raw_handle)
+	if req_seq != _lb_request_seq:
+		return prof_res
 	if not bool(prof_res.get("ok", false)):
-		if _lb_status_label != null:
-			_lb_status_label.text = "Profile/auth error: %s" % str(prof_res.get("error", ""))
+		_set_lb_busy(false)
+		_set_lb_status("Profile/auth error: %s" % str(prof_res.get("error", "")), true)
 		return prof_res
 
 	var session: Dictionary = _lb_client.get_session()
@@ -494,12 +540,15 @@ func submit_last_run_async(raw_handle: String = "") -> Dictionary:
 		str(session.get("user_id", ""))
 	)
 	if not bool(built.get("ok", false)):
-		if _lb_status_label != null:
-			_lb_status_label.text = "Submission error: %s" % str(built.get("error", ""))
+		_set_lb_busy(false)
+		_set_lb_status("Submission error: %s" % str(built.get("error", "")), true)
 		return built
 
 	var sub_res: Dictionary = await _lb_client.submit_pending_run_async(built["payload"])
-	return _apply_submit_ui(sub_res, summary)
+	if req_seq == _lb_request_seq:
+		_set_lb_busy(false)
+		return _apply_submit_ui(sub_res, summary)
+	return sub_res
 
 
 func _make_modal(modal_name: String, _half_w: float, _half_h: float) -> PanelContainer:
@@ -646,7 +695,7 @@ func _build_save_modal() -> void:
 			_web_bridge.copy_text(_save_text.text)
 		elif DisplayServer.get_name() != "headless":
 			DisplayServer.clipboard_set(_save_text.text)
-		_save_feedback.text = "Export refreshed (copied to clipboard)."
+		_set_save_feedback("Export refreshed (copied to clipboard).", false)
 	)
 	row.add_child(export_btn)
 
@@ -713,12 +762,12 @@ func _build_leaderboard_modal() -> void:
 	UiTheme.style_text_box(_lb_handle_input, 12, 8.0, 3.0)
 	handle_row.add_child(_lb_handle_input)
 
-	var save_h_btn := Button.new()
-	save_h_btn.text = "Save Handle"
-	save_h_btn.focus_mode = Control.FOCUS_NONE
-	UiTheme.style_secondary_button(save_h_btn, 10.0, 4.0)
-	save_h_btn.pressed.connect(_on_save_handle_pressed)
-	handle_row.add_child(save_h_btn)
+	_lb_save_handle_btn = Button.new()
+	_lb_save_handle_btn.text = "Save Handle"
+	_lb_save_handle_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(_lb_save_handle_btn, 10.0, 4.0)
+	_lb_save_handle_btn.pressed.connect(_on_save_handle_pressed)
+	handle_row.add_child(_lb_save_handle_btn)
 
 	var query_row := HBoxContainer.new()
 	query_row.add_theme_constant_override("separation", 6)
@@ -738,19 +787,19 @@ func _build_leaderboard_modal() -> void:
 	_lb_metric_select.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	query_row.add_child(_lb_metric_select)
 
-	var refresh_btn := Button.new()
-	refresh_btn.text = "Refresh"
-	refresh_btn.focus_mode = Control.FOCUS_NONE
-	UiTheme.style_accent_button(refresh_btn, 10.0, 4.0)
-	refresh_btn.pressed.connect(_on_refresh_pressed)
-	query_row.add_child(refresh_btn)
+	_lb_refresh_btn = Button.new()
+	_lb_refresh_btn.text = "Refresh"
+	_lb_refresh_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_accent_button(_lb_refresh_btn, 10.0, 4.0)
+	_lb_refresh_btn.pressed.connect(_on_refresh_pressed)
+	query_row.add_child(_lb_refresh_btn)
 
-	var submit_btn := Button.new()
-	submit_btn.text = "Submit Last Run"
-	submit_btn.focus_mode = Control.FOCUS_NONE
-	UiTheme.style_primary_button(submit_btn, 10.0, 4.0)
-	submit_btn.pressed.connect(_on_submit_pressed)
-	query_row.add_child(submit_btn)
+	_lb_submit_btn = Button.new()
+	_lb_submit_btn.text = "Submit Last Run"
+	_lb_submit_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_primary_button(_lb_submit_btn, 10.0, 4.0)
+	_lb_submit_btn.pressed.connect(_on_submit_pressed)
+	query_row.add_child(_lb_submit_btn)
 
 	_lb_status_label = Label.new()
 	_lb_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -781,11 +830,20 @@ func _build_leaderboard_modal() -> void:
 
 
 func _on_save_handle_pressed() -> void:
-	if _lb_status_label != null:
-		_lb_status_label.text = "Saving handle..."
+	if _lb_busy:
+		return
+	_lb_request_seq += 1
+	var req_seq: int = _lb_request_seq
+	_set_lb_busy(true)
+	_set_lb_status("Saving handle...", false)
 	var res: Dictionary = await ensure_leaderboard_profile_async(_lb_handle_input.text)
-	if _lb_status_label != null:
-		_lb_status_label.text = "Handle saved: %s" % str(res["profile"].get("handle", "")) if bool(res.get("ok", false)) else "Handle error: %s" % str(res.get("error", ""))
+	if req_seq != _lb_request_seq:
+		return
+	_set_lb_busy(false)
+	if bool(res.get("ok", false)):
+		_set_lb_status("Handle saved: %s" % str(res["profile"].get("handle", "")), false)
+	else:
+		_set_lb_status("Handle error: %s" % str(res.get("error", "")), true)
 
 
 func _on_refresh_pressed() -> void:

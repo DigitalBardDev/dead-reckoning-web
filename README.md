@@ -1,4 +1,4 @@
-# Dead Reckoning
+# Autopilot.script
 
 [![CI](https://github.com/DigitalBardDev/dead-reckoning-web/actions/workflows/ci.yml/badge.svg)](https://github.com/DigitalBardDev/dead-reckoning-web/actions/workflows/ci.yml)
 

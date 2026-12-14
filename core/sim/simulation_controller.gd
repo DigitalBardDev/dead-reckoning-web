@@ -31,6 +31,7 @@ var _mode: String = MODE_MANUAL
 var _seed: int = 1001
 var _replay_log: Array[Dictionary] = []
 var _active: bool = false
+var _is_sandbox_run: bool = false
 var _sim_speed_steps: int = 1
 var _is_paused: bool = false
 var _last_seen_fault_seq: int = 0
@@ -80,6 +81,7 @@ func preview_level(level_id: String, run_seed: int = -1, mode: String = MODE_MAN
 	_seed = LevelDefinitions.get_default_seed(canonical_id) if run_seed < 0 else run_seed
 	_mode = mode
 	_active = false
+	_is_sandbox_run = false
 	_last_seen_fault_seq = 0
 	_last_score_breakdown = {}
 	_last_verification = {}
@@ -107,7 +109,8 @@ func start_run(
 	mode: String = MODE_MANUAL,
 	script_source: String = "",
 	replay_input_log: Array[Dictionary] = [],
-	capability_mask: int = CapabilityCatalog.ALL_MASK
+	capability_mask: int = CapabilityCatalog.ALL_MASK,
+	is_sandbox: bool = false
 ) -> Dictionary:
 	var canonical_id: String = LevelDefinitions.resolve_level_id(level_id)
 	if canonical_id.is_empty():
@@ -115,6 +118,7 @@ func start_run(
 
 	_seed = LevelDefinitions.get_default_seed(canonical_id) if run_seed < 0 else run_seed
 	_mode = mode
+	_is_sandbox_run = is_sandbox
 	_replay_log = replay_input_log.duplicate(true)
 	_last_seen_fault_seq = 0
 	_last_score_breakdown = {}
@@ -377,6 +381,7 @@ func get_run_summary() -> Dictionary:
 	summary["score_breakdown"] = breakdown
 	summary["fault_count"] = _sim.vm.get_total_fault_count()
 	summary["last_fault"] = _sim.vm.get_last_fault()
+	summary["is_sandbox"] = _is_sandbox_run
 	summary["verification"] = _last_verification.duplicate(true)
 	return summary
 
@@ -403,12 +408,29 @@ func _conclude_run() -> void:
 			_sim.fuel,
 			_sim.initial_fuel,
 			_sim.tick,
-			_sim.hull_damage
+			_sim.hull_damage,
+			Scoring.get_time_bonus_horizon(_sim.level)
 		)
 	if _lander != null:
 		_lander.freeze_lander()
 	_last_finished_record = build_verification_record()
-	_last_verification = ScoreVerifier.verify_run(_last_finished_record)
+	if _is_sandbox_run:
+		_last_verification = {
+			"verdict": "UNVERIFIED",
+			"skipped": true,
+			"sandbox": true,
+			"reasons": ["Score verification skipped for sandbox run."],
+			"replayed": {},
+		}
+	elif _sim.status == Scoring.STATUS_LANDED:
+		_last_verification = ScoreVerifier.verify_run(_last_finished_record)
+	else:
+		_last_verification = {
+			"verdict": "UNVERIFIED",
+			"skipped": true,
+			"reasons": ["Score verification skipped for non-LANDED terminal status '%s'." % _sim.status],
+			"replayed": {},
+		}
 	run_finished.emit(get_run_summary())
 
 

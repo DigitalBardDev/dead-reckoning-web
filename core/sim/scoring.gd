@@ -27,6 +27,12 @@ const MIN_SURVIVAL_SCORE: float = 100.0
 const MAX_SCORE: float = 1000.0
 
 
+static func get_time_bonus_horizon(level: Dictionary) -> float:
+	if bool(level.get("is_v2_campaign", false)):
+		return maxf(TIME_BONUS_HORIZON_TICKS, float(level.get("max_ticks", 7200)) * 0.5)
+	return TIME_BONUS_HORIZON_TICKS
+
+
 static func initial_liftoff_state(level: Dictionary) -> String:
 	if bool(level.get("starts_on_launch_pad", false)):
 		return LIFTOFF_ON_LAUNCH_PAD
@@ -144,7 +150,8 @@ static func evaluate_pad_touchdown(
 		fuel,
 		initial_fuel,
 		tick,
-		total_damage
+		total_damage,
+		get_time_bonus_horizon(level)
 	)
 	return {
 		"on_pad_valid": true,
@@ -213,7 +220,8 @@ static func compute_score_breakdown(
 	fuel: float,
 	initial_fuel: float,
 	tick: int,
-	hull_damage: float
+	hull_damage: float,
+	time_horizon_ticks: float = TIME_BONUS_HORIZON_TICKS
 ) -> Dictionary:
 	if hull_damage >= DESTROY_DAMAGE_THRESHOLD:
 		return {
@@ -228,7 +236,8 @@ static func compute_score_breakdown(
 	var precision_pts: float = MAX_PRECISION_PTS * clampf(1.0 - absf(dx_to_pad) / half_pad, 0.0, 1.0)
 	var fuel_ratio: float = clampf(fuel / maxf(1e-6, initial_fuel), 0.0, 1.0)
 	var fuel_pts: float = MAX_FUEL_PTS * fuel_ratio
-	var time_pts: float = MAX_TIME_PTS * clampf(1.0 - (float(tick) / TIME_BONUS_HORIZON_TICKS), 0.0, 1.0)
+	var horizon: float = maxf(1.0, time_horizon_ticks)
+	var time_pts: float = MAX_TIME_PTS * clampf(1.0 - (float(tick) / horizon), 0.0, 1.0)
 	var damage_penalty: float = hull_damage * DAMAGE_SCORE_PENALTY_FACTOR
 	var raw: float = precision_pts + fuel_pts + time_pts - damage_penalty
 	var final_score: int = int(round(clampf(raw, MIN_SURVIVAL_SCORE, MAX_SCORE)))
@@ -248,6 +257,7 @@ static func compute_composite_score(
 	fuel: float,
 	initial_fuel: float,
 	tick: int,
-	hull_damage: float
+	hull_damage: float,
+	time_horizon_ticks: float = TIME_BONUS_HORIZON_TICKS
 ) -> int:
-	return int(compute_score_breakdown(dx_to_pad, pad_width, fuel, initial_fuel, tick, hull_damage)["final_score"])
+	return int(compute_score_breakdown(dx_to_pad, pad_width, fuel, initial_fuel, tick, hull_damage, time_horizon_ticks)["final_score"])

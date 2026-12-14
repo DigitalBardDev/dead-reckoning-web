@@ -235,7 +235,7 @@ fn on_tick() {
 """
 
 
-const V2_BASE_STARTER: String = """# Dead Reckoning v2 — Base Telemetry Starter Autopilot (VM Tier 1 compatible)
+const V2_BASE_STARTER: String = """# Autopilot.script v2 — Base Telemetry Starter Autopilot (VM Tier 1 compatible)
 # Uses only base_telemetry sensors & basic math so it runs on E01 out of the box.
 # Thruster API: set_thrust(up, left, right, cw, ccw, [down]) (6th down arg is optional, 0.0..1.0).
 fn on_tick() {
@@ -280,6 +280,19 @@ fn on_tick() {
 	set_thrust(up_cmd, left_cmd, right_cmd, cw_cmd, ccw_cmd)
 }
 """
+
+
+static func is_starter_template(code: String) -> bool:
+	var trimmed: String = code.strip_edges()
+	if trimmed.is_empty():
+		return false
+	return (
+		trimmed == LEVEL_1_STARTER.strip_edges()
+		or trimmed == LEVEL_2_STARTER.strip_edges()
+		or trimmed == LEVEL_3_STARTER.strip_edges()
+		or trimmed == LEVEL_4_STARTER.strip_edges()
+		or trimmed == V2_BASE_STARTER.strip_edges()
+	)
 
 
 static func get_template_for_level(level_id: String) -> String:

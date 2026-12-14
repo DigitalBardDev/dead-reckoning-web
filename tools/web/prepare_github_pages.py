@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -14,6 +15,15 @@ SW_PUBLIC_NAME = "coi-serviceworker.js"
 SW_SCRIPT_TAG = f'<script src="./{SW_PUBLIC_NAME}"></script>'
 RUNTIME_CONFIG_NAME = "runtime_config.js"
 RUNTIME_CONFIG_TAG = f'<script src="./{RUNTIME_CONFIG_NAME}"></script>'
+EXPORT_HTML_TITLE = "Autopilot.script"
+TITLE_TAG_RE = re.compile(r"<title>.*?</title>", re.IGNORECASE | re.DOTALL)
+
+
+def _normalize_html_title(html: str) -> str:
+    replacement = f"<title>{EXPORT_HTML_TITLE}</title>"
+    if TITLE_TAG_RE.search(html):
+        return TITLE_TAG_RE.sub(replacement, html, count=1)
+    return _inject_head_tags(html, [replacement])
 
 
 def _inject_head_tags(html: str, tags: list[str]) -> str:
@@ -74,6 +84,7 @@ def prepare_github_pages(
     html = index_path.read_text(encoding="utf-8")
     # Upgrade legacy non-dot-relative script tag if present so subpath hosting stays relative.
     html = html.replace(f'<script src="{SW_PUBLIC_NAME}"></script>', SW_SCRIPT_TAG)
+    html = _normalize_html_title(html)
     html = _inject_head_tags(html, tags_to_inject)
     index_path.write_text(html, encoding="utf-8", newline="\n")
 

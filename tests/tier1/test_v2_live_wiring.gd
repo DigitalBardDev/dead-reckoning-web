@@ -13,6 +13,9 @@ const MainUiScene = preload("res://scenes/ui/main_ui.tscn")
 const MainUiScript = preload("res://scenes/ui/main_ui.gd")
 const GravityFieldOverlayScript = preload("res://scenes/ui/gravity_field_overlay.gd")
 const ReplayGhost = preload("res://core/sim/replay_ghost.gd")
+const ProgressionEconomy = preload("res://core/progression/progression_economy.gd")
+const PersonalBests = preload("res://core/sim/personal_bests.gd")
+const StarterTemplate = preload("res://core/sim/starter_template.gd")
 
 var _failures: Array[String] = []
 var _tests_run: int = 0
@@ -30,6 +33,8 @@ func run_all(tree_root: Window = null) -> Dictionary:
 		_run_test("down_thruster_shift_launch_and_live_gravity_indicators", func(): _test_down_thruster_shift_launch_and_live_gravity_indicators(tree_root))
 		_run_test("all_sensors_unlocked_and_autopilot_main_thruster_replays_and_back_to_back", func(): _test_all_sensors_unlocked_and_autopilot_main_thruster_replays_and_back_to_back(tree_root))
 		_run_test("decoupled_playback_controls_directional_camera_and_qa_mask_gating", func(): _test_decoupled_playback_controls_directional_camera_and_qa_mask_gating(tree_root))
+		_run_test("sandbox_lockdown_modal_exclusivity_hud_and_focus", func(): _test_sandbox_lockdown_modal_exclusivity_hud_and_focus(tree_root))
+		_run_test("custom_script_preserved_across_level_switches_and_sandbox", func(): _test_custom_script_preserved_across_level_switches_and_sandbox(tree_root))
 
 	return {
 		"tests_run": _tests_run,
@@ -694,4 +699,173 @@ func _test_decoupled_playback_controls_directional_camera_and_qa_mask_gating(tre
 
 	tree_root.remove_child(ui)
 	ui.free()
+	_cleanup_paths([save_path, v1_path])
+
+
+func _test_sandbox_lockdown_modal_exclusivity_hud_and_focus(tree_root: Window) -> void:
+	# Arrange
+	var tag: String = "v2_batch2_%d" % Time.get_ticks_usec()
+	var save_path: String = "user://%s_save.json" % tag
+	var v1_path: String = "user://%s_v1.json" % tag
+	var pb_path: String = "user://%s_pb.json" % tag
+	_cleanup_paths([save_path, v1_path, pb_path])
+
+	var ui: Control = MainUiScene.instantiate()
+	ui.set_save_v2_path(save_path, v1_path)
+	tree_root.add_child(ui)
+	var ctrl: Node2D = ui.get_simulation_controller()
+	var transport = SupabaseTransport.MockTransport.new()
+	ui.set_leaderboard_client(SupabaseLeaderboardClient.new(transport))
+
+	# Act & Assert 1: HUD overlap fixes (EdgeWarningBanner offset_top >= 70.0, HudFaultBadge autowrap & bounded width <= 300)
+	var hud: Control = ui.get_flight_hud()
+	var edge_banner: Control = hud.find_child("EdgeWarningBanner", true, false) as Control
+	var fault_badge: Label = hud.find_child("HudFaultBadge", true, false) as Label
+	_assert_true(edge_banner != null and edge_banner.offset_top >= 70.0, "EdgeWarningBanner offset_top must be >= 70.0 to avoid overlapping top HUD cards")
+	_assert_true(fault_badge != null and fault_badge.autowrap_mode == TextServer.AUTOWRAP_WORD_SMART, "HudFaultBadge must enable AUTOWRAP_WORD_SMART")
+	_assert_true(fault_badge != null and fault_badge.custom_minimum_size.x > 0.0 and fault_badge.custom_minimum_size.x <= 300.0, "HudFaultBadge width must be bounded <= 300 px")
+
+	# Act & Assert 2: Sandbox run -> LANDED blocks SaveManagerV2 progression, receipts, and leaderboard even after post-run Ctrl+Shift+U off
+	ui.set_sandbox_unlock_active(true)
+	ui.select_v2_level("E01", 101)
+	ui._mode_select.select(1)
+	ui._on_mode_selected(1)
+	ui.set_code_text(StarterTemplate.V2_BASE_STARTER)
+	_assert_true(bool(ui._start_active_run()["ok"]), "Sandbox E01 autopilot run must start")
+	var steps: int = 0
+	while ctrl.is_running() and steps < 7200:
+		ctrl.step_one_tick()
+		steps += 1
+	_assert_eq(ctrl.get_status(), Scoring.STATUS_LANDED, "Sandbox E01 starter should land cleanly")
+	_assert_true(bool(ui._last_summary.get("is_sandbox", false)), "Completed sandbox summary must be stamped is_sandbox=true")
+	_assert_true(ui.get_summary_modal_state()["v2_text"].contains("SANDBOX RUN"), "Summary modal must clearly label SANDBOX RUN")
+	_assert_eq(ui.get_save_manager_v2().get_credits(), 0, "Sandbox landing must award 0 credits")
+	_assert_true(not ui.get_save_manager_v2().is_level_unlocked("E02"), "Sandbox landing must not unlock E02")
+	_assert_eq(ui.get_save_manager_v2().get_highest_medal_for_level("E01"), "none", "Sandbox landing must not record E01 medal")
+	_assert_eq(ui.copy_last_run_receipt(), "", "Sandbox run must block receipt export")
+	_assert_true(not bool(ui.get_v2_panels().submit_last_run("Pilot_One")["ok"]), "Sandbox run must block leaderboard submission")
+
+	# Toggle sandbox OFF post-run -> _preview_current_selection resets summary & blocks exploit
+	ui.set_sandbox_unlock_active(false)
+	_assert_true(not ui._summary_modal.visible, "Disabling sandbox post-run must dismiss summary and reset preview")
+	_assert_true(ui._last_summary.is_empty(), "Disabling sandbox post-run must clear sandbox _last_summary")
+	_assert_true(not bool(ui.get_v2_panels().submit_last_run("Pilot_One")["ok"]), "Post-toggle-off submit must still be blocked")
+
+	# Defense-in-depth in core/ modules for is_sandbox=true
+	var fake_sb_summary: Dictionary = {
+		"level_id": "E01", "seed": 101, "mode": "autopilot", "status": Scoring.STATUS_LANDED,
+		"score": 900, "tick": 600, "fuel_remaining": 80.0, "initial_fuel": 100.0, "hull_damage": 0.0,
+		"run_hash": "a".repeat(64), "is_sandbox": true,
+	}
+	var econ_blk: Dictionary = ProgressionEconomy.process_completed_run(ui.get_save_manager_v2(), fake_sb_summary, {}, {}, "", false)
+	_assert_true(not bool(econ_blk["ok"]) and bool(econ_blk.get("sandbox_blocked", false)), "ProgressionEconomy must reject is_sandbox=true")
+	var pb_store = PersonalBests.new(pb_path)
+	var pb_blk: Dictionary = pb_store.record_run(fake_sb_summary, {"verdict": "VERIFIED"})
+	_assert_true(not bool(pb_blk["recorded"]) and bool(pb_blk.get("sandbox_blocked", false)), "PersonalBests must reject is_sandbox=true")
+	var lb_blk: Dictionary = SupabaseLeaderboardClient.build_submission_payload(fake_sb_summary, {"script_source": "fn on_tick() {}"}, "Pilot_One", "uid-1")
+	_assert_true(not bool(lb_blk["ok"]), "SupabaseLeaderboardClient must reject is_sandbox=true")
+
+	# v2 missing capability_mask defaults to DEFAULT_MASK (1), rejecting locked wind_x
+	var locked_script: String = "fn on_tick() {\n\tlet w = wind_x\n\tset_thrust(clamp(w, 0.0, 1.0), 0.0, 0.0, 0.0, 0.0)\n}\n"
+	var sv_missing_mask: Dictionary = ScoreVerifier.verify_run({
+		"level_id": "E01", "seed": 101, "mode": "autopilot", "status": Scoring.STATUS_LANDED,
+		"score": 500, "tick": 100, "run_hash": "b".repeat(64), "script": locked_script,
+	})
+	_assert_eq(str(sv_missing_mask["verdict"]), ScoreVerifier.RESULT_MISMATCH, "ScoreVerifier must default missing v2 capability_mask to DEFAULT_MASK and reject wind_x")
+	var lv_missing_mask: Dictionary = LeaderboardVerifier.verify_row_locally({
+		"level_id": "E01", "seed": 101, "mode": "autopilot", "score": 500, "ticks_elapsed": 100,
+		"run_hash": "b".repeat(64), "fuel_used": 10.0, "avg_gas_per_tick": 10.0, "script_length": 5,
+		"script_source": locked_script,
+	})
+	_assert_true(not bool(lv_missing_mask["verified"]), "LeaderboardVerifier must default missing v2 capability_mask to DEFAULT_MASK and reject wind_x")
+
+	# Act & Assert 3: Mutually exclusive modals + R reset & Ctrl+Shift+U blocked while modal is open
+	ui._mode_select.select(0)
+	ui._on_mode_selected(0)
+	ui.get_v2_panels().open_upgrades()
+	_assert_true(ui.get_v2_panels().is_any_panel_open(), "Upgrades modal opens cleanly")
+	var sb_ev := InputEventKey.new()
+	sb_ev.keycode = KEY_U
+	sb_ev.ctrl_pressed = true
+	sb_ev.shift_pressed = true
+	sb_ev.pressed = true
+	ui._unhandled_input(sb_ev)
+	_assert_true(not ui.is_sandbox_unlock_active(), "Ctrl+Shift+U must be blocked while a modal is open")
+	var r_ev := InputEventAction.new()
+	r_ev.action = "restart_run"
+	r_ev.pressed = true
+	ui._unhandled_input(r_ev)
+	_assert_true(ui.get_v2_panels().is_any_panel_open(), "Pressing R while a modal is open must NOT reset/close the modal")
+
+	# Opening summary closes v2 panels; opening Leaderboard hides summary modal
+	ui._on_run_finished(ctrl.get_run_summary())
+	_assert_true(ui._summary_modal.visible and not ui.get_v2_panels().is_any_panel_open(), "_on_run_finished must close v2 panels before showing summary modal")
+	ui._leaderboard_btn.pressed.emit()
+	_assert_true(not ui._summary_modal.visible and ui.get_v2_panels().is_any_panel_open(), "Opening Leaderboard must hide summary modal")
+	ui.get_v2_panels().close_all()
+
+	# Act & Assert 4: SpinBox inner LineEdit treated as text focus; unpausing Manual releases text focus
+	ui._seed_spin.get_line_edit().grab_focus()
+	_assert_true(ui._is_text_focus_active(), "SpinBox focus must be treated as active text focus")
+	ui._code_edit.grab_focus()
+	_assert_true(ui._is_text_focus_active(), "CodeEdit focus must be active before unpause")
+	ui._set_paused(true)
+	ui._set_paused(false)
+	_assert_true(not ui._is_text_focus_active(), "Unpausing Manual run must release GUI text focus so thrusters respond")
+
+	tree_root.remove_child(ui)
+	ui.free()
+	_cleanup_paths([save_path, v1_path, pb_path])
+
+
+func _test_custom_script_preserved_across_level_switches_and_sandbox(tree_root: Window) -> void:
+	# Arrange
+	var tag: String = "v2_script_persist_%d" % Time.get_ticks_usec()
+	var save_path: String = "user://%s_save.json" % tag
+	var v1_path: String = "user://%s_v1.json" % tag
+	_cleanup_paths([save_path, v1_path])
+
+	# Verify StarterTemplate.is_starter_template() matches built-in starters and rejects custom/empty scripts
+	_assert_true(StarterTemplate.is_starter_template(StarterTemplate.V2_BASE_STARTER), "is_starter_template must match V2_BASE_STARTER")
+	_assert_true(StarterTemplate.is_starter_template(StarterTemplate.LEVEL_1_STARTER), "is_starter_template must match LEVEL_1_STARTER")
+	_assert_true(StarterTemplate.is_starter_template(StarterTemplate.LEVEL_4_STARTER), "is_starter_template must match LEVEL_4_STARTER")
+	_assert_true(not StarterTemplate.is_starter_template(""), "is_starter_template must return false for empty text")
+	_assert_true(not StarterTemplate.is_starter_template("fn on_tick() { set_thrust(0.5, 0.0, 0.0, 0.0, 0.0) }"), "is_starter_template must return false for custom script")
+
+	var ui: Control = MainUiScene.instantiate()
+	ui.set_save_v2_path(save_path, v1_path)
+	tree_root.add_child(ui)
+
+	# Unlock E02 in normal mode and store an older E02 draft to prove switching preserves active custom code
+	ui.get_save_manager_v2().unlock_level("E02", true)
+	ui.get_save_manager_v2().save_script_draft("E02", "fn on_tick() {\n\t# stale E02 draft\n\tset_thrust(0.1, 0.0, 0.0, 0.0, 0.0)\n}\n", true)
+
+	# Act 1: Write custom script on E01 -> switch to E02 (normal mode)
+	var custom_script: String = "# Universal Pilot v1\nfn on_tick() {\n\tset_thrust(0.42, 0.0, 0.0, 0.0, 0.0)\n}\n"
+	ui._code_edit.text = custom_script
+	ui._on_code_edit_text_changed()
+	_assert_true(ui.select_v2_level("E02"), "Switching to unlocked E02 must succeed")
+	_assert_eq(ui.get_code_text(), custom_script, "Switching from E01 to E02 must preserve custom script verbatim")
+	_assert_eq(ui.get_save_manager_v2().get_saved_script("E02"), custom_script, "Active custom script must persist to unlocked E02 draft in normal mode")
+
+	# Act 2: Enable Sandbox and switch to locked EX05 -> custom script preserved verbatim without leaking EX05 draft to save_v2
+	ui.set_sandbox_unlock_active(true)
+	_assert_true(ui.select_v2_level("EX05"), "Switching to EX05 in Sandbox mode must succeed")
+	_assert_eq(ui.get_code_text(), custom_script, "Switching to EX05 in Sandbox must preserve custom script verbatim")
+	_assert_eq(ui.get_save_manager_v2().get_saved_script("EX05"), "", "Sandbox switch to locked EX05 must not write draft to save_v2")
+
+	# Act 3: Clicking Starter explicitly resets editor to the current level's starter template
+	ui._on_load_template_pressed()
+	_assert_eq(ui.get_code_text(), StarterTemplate.get_template_for_level("EX05"), "Starter button must explicitly reset editor to current level starter template")
+
+	# Act 4: Reloading MainUi from disk in normal mode restores persisted custom script on E01
+	tree_root.remove_child(ui)
+	ui.free()
+	var ui_reloaded: Control = MainUiScene.instantiate()
+	ui_reloaded.set_save_v2_path(save_path, v1_path)
+	tree_root.add_child(ui_reloaded)
+	_assert_eq(ui_reloaded.get_code_text(), custom_script, "Reloading MainUi in normal mode must restore persisted custom script")
+
+	tree_root.remove_child(ui_reloaded)
+	ui_reloaded.free()
 	_cleanup_paths([save_path, v1_path])

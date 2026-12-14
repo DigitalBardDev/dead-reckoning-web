@@ -281,10 +281,16 @@ func _test_save_manager_v2_v1_personal_bests_migration() -> bool:
 	var e02: Dictionary = reloaded.get_level_progress("E02")
 	var e04: Dictionary = reloaded.get_level_progress("E04")
 	_assert_true(bool(e01["unlocked"]) and bool(e02["unlocked"]), "Migrated v1 levels must unlock E01 and E02")
+	_assert_true(reloaded.is_level_unlocked("E03"), "Migrating cleared E02 must unlock successor E03 in V2_LEVEL_ORDER")
 	_assert_eq(str(e01["best_medal"]["autopilot"]), SaveManagerV2.MEDAL_SILVER, "Clean >= 650 v1 run migrates as silver")
 	_assert_eq(str(e02["best_medal"]["manual"]), SaveManagerV2.MEDAL_BRONZE, "Damaged < 650 v1 run migrates as bronze")
 	_assert_eq(str(e01["best_replay"]["autopilot"]["run_hash"]), "legacy_hash_l1", "Migrated v1 replay hash preserved")
 	_assert_true(not bool(e04["unlocked"]), "Skipped MISMATCH v1 entry must not unlock E04")
+	# Case-insensitive canonical level_id lookup parity
+	_assert_true(reloaded.is_level_unlocked("e03"), "Lowercase level_id lookup must resolve canonically to E03")
+	_assert_eq(reloaded.get_highest_medal_for_level("e01"), SaveManagerV2.MEDAL_SILVER, "Lowercase e01 medal lookup must match E01")
+	reloaded.save_script_draft("e02", "fn on_tick() {}", false)
+	_assert_eq(reloaded.get_saved_script("E02"), "fn on_tick() {}", "Lowercase save_script_draft must store under canonical E02 key")
 
 	_remove_user_file(save_path)
 	_remove_user_file(v1_path)

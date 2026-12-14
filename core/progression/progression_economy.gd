@@ -427,6 +427,16 @@ static func process_completed_run(
 	script_source: String = "",
 	persist: bool = true
 ) -> Dictionary:
+	if bool(run_summary.get("is_sandbox", false)) or bool(replay_record.get("is_sandbox", false)):
+		return {
+			"ok": false,
+			"sandbox_blocked": true,
+			"error": "Sandbox runs are unranked and cannot award progression.",
+			"credits_earned": 0,
+			"credits_total": save_manager.get_credits() if save_manager != null else 0,
+			"unlocked_levels": [],
+			"newly_unlocked_blueprints": [],
+		}
 	var level_id: String = str(run_summary.get("level_id", level_config.get("level_id", ""))).strip_edges()
 	var mode: String = str(run_summary.get("mode", "autopilot")).strip_edges().to_lower()
 	if level_id.is_empty():

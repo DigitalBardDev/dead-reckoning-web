@@ -14,9 +14,10 @@ static func format_receipt(summary: Dictionary, verification: Dictionary = {}) -
 	var level_tier: String = str(summary.get("level_difficulty", ""))
 	var seed_val: int = int(summary.get("seed", 0))
 	var mode: String = str(summary.get("mode", "autopilot"))
-	var cap_mask: int = int(summary.get("capability_mask", CapabilityCatalog.ALL_MASK))
+	var default_mask: int = CapabilityCatalog.DEFAULT_MASK if LevelDefinitions.is_v2_level(level_id) else CapabilityCatalog.ALL_MASK
+	var cap_mask: int = int(summary.get("capability_mask", default_mask))
 	var cap_ids: Array[String] = CapabilityCatalog.decode_mask(cap_mask)
-	var status: String = str(summary.get("display_status", summary.get("status", "UNKNOWN")))
+	var status: String = _normalize_receipt_status(str(summary.get("status", summary.get("display_status", "UNKNOWN"))))
 	var ticks: int = int(summary.get("tick", 0))
 	var elapsed_sec: float = float(ticks) / FIXED_HZ
 	var fuel_rem: float = float(summary.get("fuel_remaining", summary.get("fuel", 0.0)))
@@ -40,8 +41,8 @@ static func format_receipt(summary: Dictionary, verification: Dictionary = {}) -
 		"capability_mask: %d (%s)" % [cap_mask, ", ".join(cap_ids)],
 		"status: %s" % status,
 		"ticks: %d (%.2fs)" % [ticks, elapsed_sec],
-		"fuel: %.2f / %.2f" % [fuel_rem, init_fuel],
-		"hull_damage: %.2f%%" % hull_dmg,
+		"fuel: %.4f / %.4f" % [fuel_rem, init_fuel],
+		"hull_damage: %.4f%%" % hull_dmg,
 		"score: %d / 1000" % score,
 		"verification: %s" % verdict,
 		"run_hash: %s" % run_hash,
@@ -100,11 +101,14 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 		var resolved_fb: String = LevelDefinitions.resolve_level_id(fallback_level_id)
 		if resolved_fb.is_empty():
 			return {"ok": false, "error": "Seed '%s' requires a valid level_id." % trimmed}
+		var fb_default_mask: int = CapabilityCatalog.DEFAULT_MASK if LevelDefinitions.is_v2_level(resolved_fb) else CapabilityCatalog.ALL_MASK
 		return {
 			"ok": true,
 			"level_id": resolved_fb,
 			"seed": int(seed_only_res["value"]),
 			"mode": "",
+			"capability_mask": fb_default_mask,
+			"status": "",
 			"run_hash": "",
 			"source_kind": "seed",
 		}
@@ -115,12 +119,19 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 	var parsed_mode: String = ""
 	var parsed_hash: String = ""
 	var parsed_cap_mask_str: String = ""
+	var parsed_status: String = ""
+	var parsed_fuel_str: String = ""
 	var saw_receipt_field: bool = false
 
 	var normalized: String = trimmed.replace("\r\n", "\n").replace("\r", "\n")
 	for raw_line in normalized.split("\n"):
 		var line: String = raw_line.strip_edges()
-		if line.is_empty() or line.begins_with("DEAD RECKONING"):
+		if line.is_empty():
+			continue
+		var upper_line: String = line.to_upper()
+		if upper_line.begins_with("DEAD RECKONING") or upper_line.begins_with("AUTOPILOT.SCRIPT") or upper_line.contains("RUN RECEIPT"):
+			if not line.contains("[%s]" % RECEIPT_VERSION):
+				return {"ok": false, "error": "Invalid or unsupported receipt header (expected [%s])." % RECEIPT_VERSION}
 			continue
 		if line.contains("=") and not line.contains(":") and line.contains(" "):
 			for tok in line.split(" ", false):
@@ -137,6 +148,9 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 							saw_receipt_field = true
 						"mode":
 							parsed_mode = tv.to_lower()
+							saw_receipt_field = true
+						"status":
+							parsed_status = _normalize_receipt_status(tv)
 							saw_receipt_field = true
 						"run_hash", "hash":
 							parsed_hash = tv
@@ -159,6 +173,12 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 				"mode":
 					parsed_mode = v.to_lower()
 					saw_receipt_field = true
+				"status":
+					parsed_status = _normalize_receipt_status(v)
+					saw_receipt_field = true
+				"fuel":
+					parsed_fuel_str = v
+					saw_receipt_field = true
 				"run_hash", "hash":
 					parsed_hash = v
 					saw_receipt_field = true
@@ -175,7 +195,12 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 			return seed_res
 		if not parsed_mode.is_empty() and parsed_mode != "manual" and parsed_mode != "autopilot":
 			return {"ok": false, "error": "Unsupported mode '%s' in receipt." % parsed_mode}
-		var parsed_cap_mask: int = CapabilityCatalog.ALL_MASK
+		if not parsed_fuel_str.is_empty():
+			var fuel_chk: Dictionary = _validate_receipt_fuel(parsed_fuel_str, canonical)
+			if not bool(fuel_chk["ok"]):
+				return fuel_chk
+		var default_mask: int = CapabilityCatalog.DEFAULT_MASK if LevelDefinitions.is_v2_level(canonical) else CapabilityCatalog.ALL_MASK
+		var parsed_cap_mask: int = default_mask
 		if not parsed_cap_mask_str.is_empty():
 			if not _is_non_negative_int(parsed_cap_mask_str) or parsed_cap_mask_str.length() > 7:
 				return {"ok": false, "error": "Invalid capability_mask '%s' in receipt." % parsed_cap_mask_str}
@@ -188,6 +213,7 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 			"seed": int(seed_res["value"]),
 			"mode": parsed_mode,
 			"capability_mask": parsed_cap_mask,
+			"status": parsed_status,
 			"run_hash": parsed_hash,
 			"source_kind": "receipt",
 		}
@@ -203,11 +229,14 @@ static func parse_receipt_or_seed(raw_text: String, fallback_level_id: String = 
 					var pair_seed_res: Dictionary = _parse_seed_int(right_seed)
 					if not pair_seed_res["ok"]:
 						return pair_seed_res
+					var pair_default_mask: int = CapabilityCatalog.DEFAULT_MASK if LevelDefinitions.is_v2_level(left_id) else CapabilityCatalog.ALL_MASK
 					return {
 						"ok": true,
 						"level_id": left_id,
 						"seed": int(pair_seed_res["value"]),
 						"mode": "",
+						"capability_mask": pair_default_mask,
+						"status": "",
 						"run_hash": "",
 						"source_kind": "challenge",
 					}
@@ -232,13 +261,37 @@ static func _split_key_value(line: String) -> Dictionary:
 	return {"key": key, "value": val}
 
 
+static func _normalize_receipt_status(raw_status: String) -> String:
+	var s: String = raw_status.strip_edges().to_upper()
+	if s == "ROUGH LANDING":
+		return "LANDED"
+	return s
+
+
+static func _validate_receipt_fuel(fuel_text: String, canonical_level_id: String) -> Dictionary:
+	var parts: PackedStringArray = fuel_text.split("/", false)
+	if parts.size() != 2:
+		return {"ok": false, "error": "Malformed fuel field '%s' in receipt." % fuel_text}
+	var rem_s: String = parts[0].strip_edges()
+	var init_s: String = parts[1].strip_edges()
+	if not rem_s.is_valid_float() or not init_s.is_valid_float():
+		return {"ok": false, "error": "Non-numeric fuel field '%s' in receipt." % fuel_text}
+	var rem: float = float(rem_s)
+	var init_f: float = float(init_s)
+	var max_allowed: float = LevelDefinitions.MAX_INITIAL_FUEL_V2 if LevelDefinitions.is_v2_level(canonical_level_id) else LevelDefinitions.MAX_INITIAL_FUEL
+	if not is_finite(rem) or not is_finite(init_f) or rem < 0.0 or init_f <= 0.0 or init_f > max_allowed + 1e-3 or rem > init_f + 1e-3:
+		return {"ok": false, "error": "Fuel values %.4f / %.4f out of allowed range (max %.1f)." % [rem, init_f, max_allowed]}
+	return {"ok": true, "fuel_remaining": rem, "initial_fuel": init_f}
+
+
 static func _parse_seed_int(text: String) -> Dictionary:
 	if not _is_non_negative_int(text):
 		return {"ok": false, "error": "Missing or invalid numeric seed '%s'." % text}
 	var trimmed_zeros: String = text.lstrip("0")
 	if trimmed_zeros.is_empty():
 		trimmed_zeros = "0"
-	if trimmed_zeros.length() > 7:
+	var max_digits: int = str(MAX_SEED).length()
+	if trimmed_zeros.length() > max_digits:
 		return {"ok": false, "error": "Seed '%s' exceeds allowed range [%d, %d]." % [text.substr(0, 24), MIN_SEED, MAX_SEED]}
 	var seed_val: int = int(trimmed_zeros)
 	if seed_val < MIN_SEED or seed_val > MAX_SEED:

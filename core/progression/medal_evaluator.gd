@@ -28,23 +28,39 @@ const DEFAULT_SAFE_VY: float = 5.0
 const DEFAULT_SAFE_ANGLE: float = 8.0
 const DEFAULT_PAD_WIDTH: float = 140.0
 
+const TIER_DEFAULT_MAX_TICKS: Dictionary = {
+	TIER_EASY: 7200,
+	TIER_MEDIUM: 8400,
+	TIER_HARD: 9000,
+	TIER_EXTRA_HARD: 9600,
+	TIER_EXTREME: 10800,
+}
+
+const TIER_GOLD_TICK_RATIOS: Dictionary = {
+	TIER_EASY: {"autopilot": 0.35, "manual": 0.42},
+	TIER_MEDIUM: {"autopilot": 0.38, "manual": 0.45},
+	TIER_HARD: {"autopilot": 0.40, "manual": 0.47},
+	TIER_EXTRA_HARD: {"autopilot": 0.42, "manual": 0.50},
+	TIER_EXTREME: {"autopilot": 0.45, "manual": 0.52},
+}
+
 const TIER_THRESHOLDS: Dictionary = {
 	TIER_EASY: {
 		"autopilot": {
 			"silver_max_damage": 10.0,
-			"silver_min_fuel_ratio": 0.40,
+			"silver_min_fuel_ratio": 0.30,
 			"gold_max_damage": 0.0,
-			"gold_min_fuel_ratio": 0.60,
-			"gold_max_ticks": 1200,
+			"gold_min_fuel_ratio": 0.45,
+			"gold_max_ticks": 2520,
 			"gold_max_dx_ratio": 0.25,
 			"gold_max_avg_gas": 260.0,
 		},
 		"manual": {
 			"silver_max_damage": 10.0,
-			"silver_min_fuel_ratio": 0.30,
+			"silver_min_fuel_ratio": 0.25,
 			"gold_max_damage": 0.0,
-			"gold_min_fuel_ratio": 0.50,
-			"gold_max_ticks": 1500,
+			"gold_min_fuel_ratio": 0.38,
+			"gold_max_ticks": 3024,
 			"gold_max_dx_ratio": 0.30,
 			"gold_max_avg_gas": -1.0,
 		},
@@ -52,19 +68,19 @@ const TIER_THRESHOLDS: Dictionary = {
 	TIER_MEDIUM: {
 		"autopilot": {
 			"silver_max_damage": 5.0,
-			"silver_min_fuel_ratio": 0.35,
+			"silver_min_fuel_ratio": 0.28,
 			"gold_max_damage": 0.0,
-			"gold_min_fuel_ratio": 0.52,
-			"gold_max_ticks": 1500,
+			"gold_min_fuel_ratio": 0.40,
+			"gold_max_ticks": 3192,
 			"gold_max_dx_ratio": 0.25,
 			"gold_max_avg_gas": 340.0,
 		},
 		"manual": {
 			"silver_max_damage": 5.0,
-			"silver_min_fuel_ratio": 0.25,
+			"silver_min_fuel_ratio": 0.22,
 			"gold_max_damage": 0.0,
-			"gold_min_fuel_ratio": 0.42,
-			"gold_max_ticks": 1800,
+			"gold_min_fuel_ratio": 0.32,
+			"gold_max_ticks": 3780,
 			"gold_max_dx_ratio": 0.30,
 			"gold_max_avg_gas": -1.0,
 		},
@@ -75,7 +91,7 @@ const TIER_THRESHOLDS: Dictionary = {
 			"silver_min_fuel_ratio": 0.30,
 			"gold_max_damage": 0.0,
 			"gold_min_fuel_ratio": 0.45,
-			"gold_max_ticks": 1800,
+			"gold_max_ticks": 3600,
 			"gold_max_dx_ratio": 0.25,
 			"gold_max_avg_gas": 450.0,
 		},
@@ -84,7 +100,7 @@ const TIER_THRESHOLDS: Dictionary = {
 			"silver_min_fuel_ratio": 0.22,
 			"gold_max_damage": 0.0,
 			"gold_min_fuel_ratio": 0.35,
-			"gold_max_ticks": 2200,
+			"gold_max_ticks": 4230,
 			"gold_max_dx_ratio": 0.30,
 			"gold_max_avg_gas": -1.0,
 		},
@@ -95,7 +111,7 @@ const TIER_THRESHOLDS: Dictionary = {
 			"silver_min_fuel_ratio": 0.25,
 			"gold_max_damage": 0.0,
 			"gold_min_fuel_ratio": 0.40,
-			"gold_max_ticks": 2100,
+			"gold_max_ticks": 4032,
 			"gold_max_dx_ratio": 0.22,
 			"gold_max_avg_gas": 550.0,
 		},
@@ -104,7 +120,7 @@ const TIER_THRESHOLDS: Dictionary = {
 			"silver_min_fuel_ratio": 0.18,
 			"gold_max_damage": 0.0,
 			"gold_min_fuel_ratio": 0.30,
-			"gold_max_ticks": 2500,
+			"gold_max_ticks": 4800,
 			"gold_max_dx_ratio": 0.28,
 			"gold_max_avg_gas": -1.0,
 		},
@@ -115,7 +131,7 @@ const TIER_THRESHOLDS: Dictionary = {
 			"silver_min_fuel_ratio": 0.20,
 			"gold_max_damage": 0.0,
 			"gold_min_fuel_ratio": 0.35,
-			"gold_max_ticks": 2400,
+			"gold_max_ticks": 4860,
 			"gold_max_dx_ratio": 0.20,
 			"gold_max_avg_gas": 650.0,
 		},
@@ -124,7 +140,7 @@ const TIER_THRESHOLDS: Dictionary = {
 			"silver_min_fuel_ratio": 0.15,
 			"gold_max_damage": 0.0,
 			"gold_min_fuel_ratio": 0.25,
-			"gold_max_ticks": 2800,
+			"gold_max_ticks": 5616,
 			"gold_max_dx_ratio": 0.25,
 			"gold_max_avg_gas": -1.0,
 		},
@@ -166,6 +182,12 @@ static func get_medal_thresholds(level_id: String, mode: String, level_config: D
 	var tier_table: Dictionary = TIER_THRESHOLDS.get(tier, TIER_THRESHOLDS[TIER_EASY])
 	var thresholds: Dictionary = Dictionary(tier_table.get(clean_mode, tier_table["autopilot"])).duplicate(true)
 
+	var default_max_ticks: int = int(TIER_DEFAULT_MAX_TICKS.get(tier, 7200))
+	var max_ticks: int = maxi(1, int(level_config.get("max_ticks", default_max_ticks)))
+	var ratio_map: Dictionary = TIER_GOLD_TICK_RATIOS.get(tier, TIER_GOLD_TICK_RATIOS[TIER_EASY])
+	var tick_ratio: float = float(ratio_map.get(clean_mode, 0.40))
+	thresholds["gold_max_ticks"] = int(round(float(max_ticks) * tick_ratio))
+
 	var overrides_var: Variant = level_config.get("medal_thresholds", null)
 	if overrides_var is Dictionary:
 		var overrides: Dictionary = overrides_var
@@ -192,9 +214,12 @@ static func get_secondary_objectives(level_id: String, mode: String, level_confi
 			return custom_out
 
 	var tier: String = get_level_tier(level_id, level_config)
+	var manual_thresholds: Dictionary = get_medal_thresholds(level_id, "manual", level_config)
+	var manual_gold_ticks: int = int(manual_thresholds.get("gold_max_ticks", 3000))
+	var manual_obj_ticks: int = maxi(manual_gold_ticks, int(round(float(manual_gold_ticks) * 1.05)))
 	match tier:
 		TIER_EASY:
-			var fuel_target: float = 0.55 if clean_mode == "autopilot" else 0.45
+			var fuel_target: float = 0.42 if clean_mode == "autopilot" else 0.35
 			return [
 				{
 					"id": "soft_touchdown",
@@ -224,8 +249,8 @@ static func get_secondary_objectives(level_id: String, mode: String, level_confi
 					"id": "efficiency",
 					"type": "efficiency",
 					"title": "Lean Flight",
-					"description": "Autopilot: <= 260 avg gas/tick; Manual: clear within 1400 ticks.",
-					"params": {"max_avg_gas": 260.0, "manual_max_ticks": 1400},
+					"description": "Autopilot: <= 260 avg gas/tick; Manual: clear within %d ticks." % manual_obj_ticks,
+					"params": {"max_avg_gas": 260.0, "manual_max_ticks": manual_obj_ticks},
 				},
 			]
 		TIER_HARD:
@@ -259,8 +284,8 @@ static func get_secondary_objectives(level_id: String, mode: String, level_confi
 					"id": "efficiency",
 					"type": "efficiency",
 					"title": "Tight Compute",
-					"description": "Autopilot: <= 420 avg gas/tick; Manual: clear within 2000 ticks.",
-					"params": {"max_avg_gas": 420.0, "manual_max_ticks": 2000},
+					"description": "Autopilot: <= 420 avg gas/tick; Manual: clear within %d ticks." % manual_obj_ticks,
+					"params": {"max_avg_gas": 420.0, "manual_max_ticks": manual_obj_ticks},
 				},
 			]
 		TIER_EXTREME:
@@ -276,8 +301,8 @@ static func get_secondary_objectives(level_id: String, mode: String, level_confi
 					"id": "efficiency",
 					"type": "efficiency",
 					"title": "Extreme Efficiency",
-					"description": "Autopilot: <= 520 avg gas/tick; Manual: clear within 2200 ticks.",
-					"params": {"max_avg_gas": 520.0, "manual_max_ticks": 2200},
+					"description": "Autopilot: <= 520 avg gas/tick; Manual: clear within %d ticks." % manual_obj_ticks,
+					"params": {"max_avg_gas": 520.0, "manual_max_ticks": manual_obj_ticks},
 				},
 			]
 		_:
@@ -381,12 +406,13 @@ static func evaluate_run(run_summary: Dictionary, level_config: Dictionary = {})
 			silver_reasons.append("Hull damage %.2f exceeds Silver cap %.2f." % [hull_damage, silver_max_dmg])
 		if fuel_ratio + 1e-6 < silver_min_fuel:
 			silver_reasons.append("Fuel ratio %.3f below Silver target %.3f." % [fuel_ratio, silver_min_fuel])
-		if abs_vx > safe_vx + 1e-6:
-			silver_reasons.append("|vx| %.2f exceeds safe_vx %.2f." % [abs_vx, safe_vx])
-		if abs_vy > safe_vy + 1e-6:
-			silver_reasons.append("|vy| %.2f exceeds safe_vy %.2f." % [abs_vy, safe_vy])
-		if abs_angle > safe_angle + 1e-6:
-			silver_reasons.append("|angle| %.2f exceeds safe_angle %.2f." % [abs_angle, safe_angle])
+		if silver_max_dmg <= 0.0:
+			if abs_vx > safe_vx + 1e-6:
+				silver_reasons.append("|vx| %.2f exceeds safe_vx %.2f." % [abs_vx, safe_vx])
+			if abs_vy > safe_vy + 1e-6:
+				silver_reasons.append("|vy| %.2f exceeds safe_vy %.2f." % [abs_vy, safe_vy])
+			if abs_angle > safe_angle + 1e-6:
+				silver_reasons.append("|angle| %.2f exceeds safe_angle %.2f." % [abs_angle, safe_angle])
 
 		# Gold evaluation
 		var gold_max_dmg: float = float(thresholds.get("gold_max_damage", 0.0))

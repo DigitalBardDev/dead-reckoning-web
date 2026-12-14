@@ -1,4 +1,4 @@
-# Dead Reckoning (v2) — Quickstart & Scripting Guide
+# Autopilot.script (v2) — Quickstart & Scripting Guide
 
 Pilot a 60 Hz 2D lander manually or program an autopilot script to clear 25 campaign levels (`E01`–`EX05`) featuring crosswinds, blast doors, gravity pockets, directional wall/ceiling pads, and auto-turrets.
 
@@ -10,7 +10,7 @@ Pilot a 60 Hz 2D lander manually or program an autopilot script to clear 25 camp
 * **Playable Web Build:** Open `/v2/` on the hosted GitHub Pages site (`/` serves legacy v1; `/v2/` serves the 25-level v2 campaign).
 * **Controls & Modes:** Toggle the left editor pane with **`◀ Editor` / `▶ Editor`**, select a **Tier / Level** and **Seed** (`0`–`999999`), and pick **Manual** or **Autopilot**.
 * **Manual Flight Keys:** `W`/`↑` (`up`), `S`/`↓` (`down`), `A`/`D` or `←`/`→` (`left`/`right`), `Q`/`E` (`ccw`/`cw`), hold `Shift` for `25%` fine thrust, `R` to reset (`Ctrl+Shift+U` toggles practice sandbox unlock, which disables verified receipts/leaderboards).
-* **Loop & Limits:** Physics and `on_tick()` run at **60 Hz** (`dt = 1/60 s`). Flights abort at **7,200 ticks (`120 s`)** or outside the corridor (`x` in `[-900, 900]`, `y` in `[-120, 840]`).
+* **Loop, Starts & Dynamic Corridors:** Physics and `on_tick()` run at **60 Hz** (`dt = 1/60 s`). `21` of `25` levels begin on a launch pad (`E02+`, with aerial drops only on `E01`, `E03`, `H01`, `XH01`). Corridors scale by tier from `2,000 × 840` (`7,200` ticks) on `E01` up to `3,300 × 1,040` (`10,800` ticks) on `EX05`, with a follow-cam and off-screen pad arrow during flight, high-relief terrain, cave overhangs/interior baffles (`E04+`), backed directional pads (`H01+`), and dynamic fuel budgets (`80`–`600` units). Flights abort on timeout or corridor exit.
 
 ### Thrusters (`set_thrust`) & Coordinates
 Call `set_thrust` inside `on_tick()` with `float` values clamped to `[0.0, 1.0]`:
@@ -36,7 +36,7 @@ All **60** telemetry fields are read-only `float`s updated every tick. Equipping
 | **`base_telemetry`** *(Starter)* | `pos_x`, `pos_y` | `px` | Hull center position (`+X` right, `+Y` up; hull is `32 × 36`). |
 | | `vx`, `vy` | `m/s` | World linear velocity (`vy > 0` climbing, `vy < 0` descending). |
 | | `angle`, `angular_vel` | `deg`, `deg/s` | Hull angle `(-180, 180]` (`+` clockwise) and spin rate. |
-| | `fuel`, `hull_damage` | units, `%` | Remaining fuel; accumulated damage (`>= 100.0` destroys craft). |
+| | `fuel`, `hull_damage` | units, `%` | Remaining fuel (`80`–`600` dynamic initial budget); damage (`>= 100.0` destroys craft). |
 | | `altitude` | `px` `[0, 2000]` | Straight-down (`-Y`) distance from hull bottom (`pos_y - 18`) to surface. |
 | | `pad_x`, `pad_y`, `pad_width` | `px` | Target pad center and full surface width. |
 | | `dx_to_pad`, `dy_to_pad` | `px` | Signed vector to pad center (`pad_x - pos_x`, `pad_y - pos_y`). |
@@ -52,7 +52,7 @@ All **60** telemetry fields are read-only `float`s updated every tick. Equipping
 | | `door_phase`, `door_period` | `[0,1]`, ticks | Normalized cycle phase and full period (`0.0` on unlatched switch doors). |
 | | `door_switch_dx`, `door_switch_dy` | `px` | Relative vector to the proximity trigger ring on `"switch"` doors (`0.0` otherwise). |
 | **`lidar_array`** *(`M04`, `400` Cr)* | `clearance_left`, `clearance_right` | `px` `[0, 2000]` | Ray distances `35°` left and `35°` right of straight down. |
-| | `lidar_left`, `lidar_right`, `lidar_down`, `lidar_up` | `px` `[0, 1000]` | 3-beam hull-width clearance along `-X`, `+X`, `-Y`, `+Y` (includes corridor walls). |
+| | `lidar_left`, `lidar_right`, `lidar_down`, `lidar_up` | `px` `[0, 1000]` | 3-beam hull-width clearance along `-X`, `+X`, `-Y`, `+Y` (includes terrain, cave overhangs/baffles, pad backing, and corridor walls). |
 | | `lidar_x`, `lidar_y` | `px` `[0, 1000]` | Pad-directed horizontal (`right`/`left`) and vertical (`up`/`down`) lidar. |
 | | `obstacle_dist`, `obstacle_gap_y`, `obstacle_gap_dy`, `obstacle_gap_height` | `px` | Nearest upcoming obstacle column distance (`1000.0` when clear), gap center `Y`, `gap_y - pos_y`, and gap height. |
 | | `vgate_dist`, `vgate_dx`, `vgate_width` | `px` | Vertical shelf-gate clearance (`1000.0` when clear), horizontal offset, and gap width. |

@@ -12,6 +12,7 @@ const COLOR_WARN := Color(0.98, 0.78, 0.28, 1.0)
 const COLOR_DANGER := Color(0.98, 0.36, 0.34, 1.0)
 const COLOR_FUEL := Color(0.30, 0.84, 0.96, 1.0)
 const COLOR_WIND := Color(0.46, 0.86, 1.0, 1.0)
+const EDGE_WARN_MARGIN: float = 110.0
 
 
 class AttitudeDial extends Control:
@@ -107,6 +108,9 @@ var _fault_badge: Label
 
 var _manual_hint_pill: PanelContainer
 var _manual_hint_label: Label
+var _edge_warn_pill: PanelContainer
+var _edge_warn_style: StyleBoxFlat
+var _edge_warn_label: Label
 
 
 func _init() -> void:
@@ -353,6 +357,8 @@ func _build_hud() -> void:
 	_fault_badge.name = "HudFaultBadge"
 	_fault_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_fault_badge.size_flags_horizontal = Control.SIZE_SHRINK_END
+	_fault_badge.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_fault_badge.custom_minimum_size = Vector2(280.0, 0.0)
 	_fault_badge.visible = false
 	_fault_badge.modulate = Color(1.0, 0.42, 0.36, 1.0)
 	_fault_badge.text = ""
@@ -383,6 +389,30 @@ func _build_hud() -> void:
 	_manual_hint_label.add_theme_color_override("font_color", Color(0.84, 0.91, 0.98, 1.0))
 	_manual_hint_pill.add_child(_manual_hint_label)
 
+	# 4. Top-Center Corridor Boundary Proximity Warning Banner (active flight only)
+	_edge_warn_pill = PanelContainer.new()
+	_edge_warn_pill.name = "EdgeWarningBanner"
+	_edge_warn_pill.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_edge_warn_pill.anchor_left = 0.5
+	_edge_warn_pill.anchor_right = 0.5
+	_edge_warn_pill.anchor_top = 0.0
+	_edge_warn_pill.anchor_bottom = 0.0
+	_edge_warn_pill.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	_edge_warn_pill.offset_top = 70.0
+	_edge_warn_pill.visible = false
+	_edge_warn_style = _make_card_style(Color(0.22, 0.08, 0.05, 0.88), COLOR_WARN, 10.0, 4.0, 6)
+	_edge_warn_pill.add_theme_stylebox_override("panel", _edge_warn_style)
+	add_child(_edge_warn_pill)
+
+	_edge_warn_label = Label.new()
+	_edge_warn_label.name = "EdgeWarningLabel"
+	_edge_warn_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_edge_warn_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_edge_warn_label.text = ""
+	_edge_warn_label.add_theme_font_size_override("font_size", 12)
+	_edge_warn_label.add_theme_color_override("font_color", COLOR_WARN)
+	_edge_warn_pill.add_child(_edge_warn_label)
+
 	_summary_text = "ALT: -- | VX: -- | VY: -- | ANG: -- | GRAV: ↓ 1.0g (3.72)\nFUEL: -- | HULL: -- | WIND: CALM | TICK: 0 | AUTOPILOT"
 
 
@@ -394,7 +424,8 @@ func update_telemetry(
 	grav_tag: String,
 	wind_tag: String,
 	liftoff_state: String,
-	active_zone_kind: String
+	active_zone_kind: String,
+	is_active_flight: bool = false
 ) -> void:
 	var alt: float = float(tel.get("altitude", 0.0))
 	var vx: float = float(tel.get("vx", 0.0))
@@ -501,6 +532,69 @@ func update_telemetry(
 		_grav_badge.text = ""
 		_grav_badge.modulate = GravityFieldOverlayScript.COLOR_DEFAULT
 
+	_update_edge_warning(tel, cfg, is_active_flight, tick_val)
+
+
+func _update_edge_warning(tel: Dictionary, cfg: Dictionary, is_active_flight: bool, tick_val: int) -> void:
+	if _edge_warn_pill == null or _edge_warn_label == null:
+		return
+	var corridor: Dictionary = cfg.get("corridor", {})
+	if not is_active_flight or corridor.is_empty():
+		clear_edge_warning()
+		return
+
+	var px: float = float(tel.get("pos_x", 0.0))
+	var py: float = float(tel.get("pos_y", 0.0))
+	var min_x: float = float(corridor.get("min_x", -900.0))
+	var max_x: float = float(corridor.get("max_x", 900.0))
+	var max_y: float = float(corridor.get("max_y", 840.0))
+
+	var d_ceil: float = max_y - py
+	var d_left: float = px - min_x
+	var d_right: float = max_x - px
+
+	var tags: Array[String] = []
+	var min_dist: float = EDGE_WARN_MARGIN
+	if d_ceil < EDGE_WARN_MARGIN:
+		tags.append("▲ CEILING LIMIT (%.0fm)" % maxf(0.0, d_ceil))
+		min_dist = minf(min_dist, d_ceil)
+	if d_left < EDGE_WARN_MARGIN:
+		tags.append("◄ LEFT CORRIDOR EDGE (%.0fm)" % maxf(0.0, d_left))
+		min_dist = minf(min_dist, d_left)
+	if d_right < EDGE_WARN_MARGIN:
+		tags.append("RIGHT CORRIDOR EDGE (%.0fm) ►" % maxf(0.0, d_right))
+		min_dist = minf(min_dist, d_right)
+
+	if tags.is_empty():
+		clear_edge_warning()
+		return
+
+	var severity: float = clampf(1.0 - (maxf(0.0, min_dist) / EDGE_WARN_MARGIN), 0.0, 1.0)
+	var pulse: float = 0.5 + 0.5 * sin(float(tick_val) * 0.35)
+	var tone: Color = COLOR_WARN.lerp(COLOR_DANGER, severity)
+	var bg_col := Color(lerpf(0.20, 0.32, severity), lerpf(0.11, 0.05, severity), 0.05, 0.82 + 0.14 * pulse)
+	var brd_col := Color(tone.r, tone.g, tone.b, 0.72 + 0.28 * pulse)
+
+	_edge_warn_style.bg_color = bg_col
+	_edge_warn_style.border_color = brd_col
+	_edge_warn_label.text = "  |  ".join(tags)
+	_edge_warn_label.add_theme_color_override("font_color", tone)
+	_edge_warn_pill.visible = true
+
+
+func clear_edge_warning() -> void:
+	if _edge_warn_pill != null:
+		_edge_warn_pill.visible = false
+	if _edge_warn_label != null:
+		_edge_warn_label.text = ""
+
+
+func get_edge_warning_state() -> Dictionary:
+	return {
+		"visible": _edge_warn_pill.visible if _edge_warn_pill != null else false,
+		"text": _edge_warn_label.text if _edge_warn_label != null else "",
+	}
+
 
 func get_hud_text() -> String:
 	return _summary_text
@@ -547,4 +641,6 @@ func get_layout_metrics() -> Dictionary:
 		"fuel_bar_value": _fuel_bar.value if _fuel_bar != null else 0.0,
 		"hull_bar_value": _hull_bar.value if _hull_bar != null else 0.0,
 		"manual_hint_visible": _manual_hint_pill.visible if _manual_hint_pill != null else false,
+		"edge_warning_visible": _edge_warn_pill.visible if _edge_warn_pill != null else false,
+		"edge_warning_text": _edge_warn_label.text if _edge_warn_label != null else "",
 	}

@@ -31,6 +31,7 @@ func run_all() -> Dictionary:
 	_run_test("auto_turrets_tick_cadence_threat_radar_and_damage", Callable(self, "_test_auto_turrets_tick_cadence_threat_radar_and_damage"))
 	_run_test("slow_deterministic_turret_tracking", Callable(self, "_test_slow_deterministic_turret_tracking"))
 	_run_test("v2_campaign_seed_tick_determinism_and_verifier_parity", Callable(self, "_test_v2_campaign_seed_tick_determinism_and_verifier_parity"))
+	_run_test("cave_sensor_pad_docking_and_projectile_wall_block_order", Callable(self, "_test_cave_sensor_pad_docking_and_projectile_wall_block_order"))
 
 	return {
 		"tests_run": _tests_run,
@@ -72,24 +73,67 @@ func _test_all_25_levels_load_invariants_and_e01_high_offset_spawn() -> void:
 	var v1_dx: float = absf(float(v1_l1["pad_x"]) - (v1_l1["spawn_pos"] as Vector2).x)
 	var v1_dy: float = (v1_l1["spawn_pos"] as Vector2).y - float(v1_l1["pad_y"])
 
-	# Act & Assert: All 25 levels pass invariants across default and custom seeds
+	# Act & Assert: All 25 levels pass R1-R5 invariants across default and 9 randomized seeds
+	var launch_count: int = 0
+	var aerial_ids: Array[String] = []
 	for lid in ids:
 		_assert_true(LevelDefinitions.is_v2_level(lid), "%s should be recognized as v2 level" % lid)
 		_assert_eq(LevelDefinitions.resolve_level_id(lid.to_lower()), lid, "Case-insensitive resolution for %s" % lid)
-		for test_seed in [-1, 1, 7, 42]:
+		for test_seed in [-1, 1, 2, 7, 13, 21, 42, 77, 99, 137]:
 			var lvl: Dictionary = LevelDefinitions.get_level(lid, test_seed)
 			var inv: Dictionary = LevelDefinitions.validate_level_invariants(lvl)
 			_assert_true(bool(inv["ok"]), "%s seed=%d invariant failure: %s" % [lid, test_seed, str(inv["errors"])])
+			var f_init: float = float(lvl.get("initial_fuel", 0.0))
+			_assert_true(
+				f_init >= LevelDefinitions.MIN_INITIAL_FUEL and f_init <= LevelDefinitions.MAX_INITIAL_FUEL_V2,
+				"%s seed=%d initial_fuel=%.1f must stay in [%.1f..%.1f]" % [lid, test_seed, f_init, LevelDefinitions.MIN_INITIAL_FUEL, LevelDefinitions.MAX_INITIAL_FUEL_V2]
+			)
+		var def_lvl: Dictionary = LevelDefinitions.get_level(lid, -1)
+		if bool(def_lvl.get("starts_on_launch_pad", false)):
+			launch_count += 1
+		else:
+			aerial_ids.append(lid)
+		var p_ang: float = float(def_lvl.get("pad_angle_deg", 0.0))
+		if not is_equal_approx(p_ang, 0.0):
+			var has_backing: bool = false
+			for obs in def_lvl.get("obstacles", []):
+				if str(obs.get("gate_kind", "")) == "pad_structure":
+					has_backing = true
+					break
+			_assert_true(has_backing, "%s directional pad (%.0f deg) must include pad_structure backing" % [lid, p_ang])
 
-	# E01 starts higher and further off-axis than v1 calibration
+	# Launch-pad majority contract: 21 launch pads, 4 deliberate aerial drops (E01, E03, H01, XH01)
+	_assert_eq(launch_count, 21, "v2 campaign must use launch-pad starts on 21 of 25 levels")
+	_assert_eq(aerial_ids, ["E01", "E03", "H01", "XH01"], "Only E01, E03, H01, and XH01 may use aerial drop starts")
+
+	# E01 starts higher and further off-axis than v1 calibration; Easy horizontal spans grow E01 -> E05
 	var e01: Dictionary = LevelDefinitions.get_level("E01", -1)
 	var e01_dx: float = absf(float(e01["pad_x"]) - (e01["spawn_pos"] as Vector2).x)
 	var e01_dy: float = (e01["spawn_pos"] as Vector2).y - float(e01["pad_y"])
 	_assert_true(e01_dy > v1_dy + 100.0, "E01 spawn altitude delta (%.1f) must be substantially higher than v1 L1 (%.1f)" % [e01_dy, v1_dy])
 	_assert_true(e01_dx > v1_dx + 80.0, "E01 spawn horizontal offset (%.1f) must be further off-axis than v1 L1 (%.1f)" % [e01_dx, v1_dx])
+	var prev_easy_w: float = 0.0
+	for easy_id in ["E01", "E02", "E03", "E04", "E05"]:
+		var el: Dictionary = LevelDefinitions.get_level(easy_id, -1)
+		var ec: Dictionary = el["corridor"]
+		var ew: float = float(ec["max_x"]) - float(ec["min_x"])
+		_assert_true(ew > prev_easy_w, "%s corridor width (%.0f) must grow beyond previous Easy level (%.0f)" % [easy_id, ew, prev_easy_w])
+		prev_easy_w = ew
+		if easy_id != "E01":
+			var edx: float = absf(float(el["pad_x"]) - (el["spawn_pos"] as Vector2).x)
+			_assert_true(edx > e01_dx, "%s horizontal run (%.0f) must exceed E01 (%.0f)" % [easy_id, edx, e01_dx])
 
-	# Tier feature checks
-	_assert_true(LevelDefinitions.get_level("M02", 202)["timed_doors"].size() >= 1, "M02 must have timed blast door")
+	# Data-driven contract: zero hardcoded level_id/canonical equality branches in campaign_levels_v2.gd
+	var gen_src: String = FileAccess.get_file_as_string("res://core/sim/campaign_levels_v2.gd")
+	var re_hack := RegEx.new()
+	re_hack.compile("(level_id|canonical)\\s*==")
+	_assert_true(re_hack.search(gen_src) == null, "campaign_levels_v2.gd must contain zero hardcoded level_id/canonical branches")
+
+	# Tier feature & cave archetype checks
+	_assert_true(_has_obstacle_kind(LevelDefinitions.get_level("E04", -1), "cave_roof"), "E04 must generate cave_roof overhang")
+	_assert_true(_has_obstacle_kind(LevelDefinitions.get_level("E05", -1), "cave_wall"), "E05 must generate cave_wall canyon baffle")
+	_assert_true(LevelDefinitions.get_level("M02", 202)["timed_doors"].size() >= 1, "M02 must have switch blast door")
+	_assert_true(_has_obstacle_kind(LevelDefinitions.get_level("M05", -1), "cave_roof") and _has_obstacle_kind(LevelDefinitions.get_level("M05", -1), "cave_wall"), "M05 enclosed_vault must generate both cave_roof and cave_wall")
 	_assert_near(float(LevelDefinitions.get_level("H01", 301)["pad_angle_deg"]), 90.0, 1e-4, "H01 must use 90 deg left-wall pad")
 	_assert_near(float(LevelDefinitions.get_level("H02", 302)["pad_angle_deg"]), 270.0, 1e-4, "H02 must use 270 deg right-wall pad")
 	_assert_near(float(LevelDefinitions.get_level("H03", 303)["pad_angle_deg"]), 180.0, 1e-4, "H03 must use 180 deg ceiling pad")
@@ -97,6 +141,21 @@ func _test_all_25_levels_load_invariants_and_e01_high_offset_spawn() -> void:
 	_assert_true(LevelDefinitions.get_level("XH03", 403)["turrets"].size() >= 1, "XH03 must have auto-turret")
 	var ex05: Dictionary = LevelDefinitions.get_level("EX05", 505)
 	_assert_true(ex05["timed_doors"].size() >= 2 and ex05["gravity_zones"].size() >= 3 and ex05["turrets"].size() >= 3, "EX05 must combine doors, gravity zones, and turrets")
+
+
+func _has_obstacle_kind(lvl: Dictionary, target_kind: String) -> bool:
+	for obs in lvl.get("obstacles", []):
+		if str(obs.get("gate_kind", "horizontal")) == target_kind:
+			return true
+	return false
+
+
+func _get_horizontal_gate_pillars(lvl: Dictionary) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for obs in lvl.get("obstacles", []):
+		if str(obs.get("gate_kind", "horizontal")) == "horizontal":
+			out.append(obs)
+	return out
 
 
 func _test_timed_blast_doors_tick_determinism_collision_and_sensor() -> void:
@@ -361,7 +420,8 @@ func _test_slow_deterministic_turret_tracking() -> void:
 	var t_pos := Vector2(float(turret["pos_x"]), float(turret["pos_y"]))
 	var init_angle: float = float(sim_a.turret_states[0]["angle_rad"])
 	var turn_rate_deg_s: float = float(turret.get("turn_rate_deg_s", 12.0))
-	var off_axis_pos := Vector2(t_pos.x + 260.0, 420.0)
+	var is_ceil_mount: bool = str(turret.get("mount", "ceiling")) == "ceiling"
+	var off_axis_pos := Vector2(t_pos.x + 180.0, t_pos.y + (-220.0 if is_ceil_mount else 220.0))
 
 	# Act: Hold craft off-axis for 60 ticks and verify slow, bounded, deterministic tracking
 	var prev_angle: float = init_angle
@@ -457,16 +517,20 @@ fn on_tick() {
 
 
 func _test_medium_tier_layout_spacing_apertures_and_switch_tether() -> void:
-	# Arrange & Assert 1: M01 and M03 remain intact with valid invariants
+	# Arrange & Assert 1: M01 and M03 launch-pad layouts pass invariants with expected corridors and gates
 	var m01: Dictionary = LevelDefinitions.get_level("M01", 201)
 	var m03: Dictionary = LevelDefinitions.get_level("M03", 203)
 	_assert_true(bool(LevelDefinitions.validate_level_invariants(m01)["ok"]), "M01 default seed invariants must pass")
 	_assert_true(bool(LevelDefinitions.validate_level_invariants(m03)["ok"]), "M03 default seed invariants must pass")
-	_assert_near(float(m01["obstacles"][0]["center_x"]), -197.0, 1e-4, "M01 gate 1 x must remain intact")
-	_assert_near(float(m03["obstacles"][0]["center_x"]), -52.0, 1e-4, "M03 gate 1 x must remain intact")
+	_assert_true(bool(m01.get("starts_on_launch_pad", false)), "M01 must start on a launch pad")
+	_assert_true(bool(m03.get("starts_on_launch_pad", false)), "M03 must start on a launch pad")
+	_assert_eq(_get_horizontal_gate_pillars(m01).size(), 2, "M01 must generate 1 horizontal gate (2 pillars)")
+	_assert_eq(_get_horizontal_gate_pillars(m03).size(), 2, "M03 must generate 1 horizontal gate (2 pillars)")
+	_assert_true(_has_obstacle_kind(m03, "cave_wall"), "M03 walled_canyon must generate cave_wall")
 
 	# Arrange & Assert 2: M02 switch standoff gives tailwind braking space and dashed tether renders cleanly
 	var m02: Dictionary = LevelDefinitions.get_level("M02", 202)
+	_assert_true(_has_obstacle_kind(m02, "cave_roof"), "M02 cave_overhang must generate cave_roof")
 	var m02_door: Dictionary = m02["timed_doors"][0]
 	var m02_dx_gate: float = absf(float(m02_door["trigger_x"]) - float(m02_door["center_x"]))
 	var m02_dx_spawn: float = absf(float(m02_door["trigger_x"]) - (m02["spawn_pos"] as Vector2).x)
@@ -492,8 +556,9 @@ func _test_medium_tier_layout_spacing_apertures_and_switch_tether() -> void:
 	for seed_val in [204, 1, 7, 42]:
 		var m04: Dictionary = LevelDefinitions.get_level("M04", seed_val)
 		_assert_true(bool(LevelDefinitions.validate_level_invariants(m04)["ok"]), "M04 seed=%d invariants must pass" % seed_val)
-		var g1_x: float = float(m04["obstacles"][0]["center_x"])
-		var g2_x: float = float(m04["obstacles"][2]["center_x"])
+		var m04_hp: Array[Dictionary] = _get_horizontal_gate_pillars(m04)
+		var g1_x: float = float(m04_hp[0]["center_x"])
+		var g2_x: float = float(m04_hp[2]["center_x"])
 		var spacing: float = absf(g2_x - g1_x)
 		var door_h: float = float(m04["timed_doors"][0]["height"])
 		_assert_true(spacing >= 320.0, "M04 seed=%d gate spacing %.1f must provide comfortable staging runway (>= 320)" % [seed_val, spacing])
@@ -502,8 +567,9 @@ func _test_medium_tier_layout_spacing_apertures_and_switch_tether() -> void:
 	for seed_val in [205, 1, 7, 42]:
 		var m05: Dictionary = LevelDefinitions.get_level("M05", seed_val)
 		_assert_true(bool(LevelDefinitions.validate_level_invariants(m05)["ok"]), "M05 seed=%d invariants must pass" % seed_val)
-		var g1_x: float = float(m05["obstacles"][0]["center_x"])
-		var g2_x: float = float(m05["obstacles"][2]["center_x"])
+		var m05_hp: Array[Dictionary] = _get_horizontal_gate_pillars(m05)
+		var g1_x: float = float(m05_hp[0]["center_x"])
+		var g2_x: float = float(m05_hp[2]["center_x"])
 		var spacing: float = absf(g2_x - g1_x)
 		var door1_h: float = float(m05["timed_doors"][0]["height"])
 		var door2_h: float = float(m05["timed_doors"][1]["height"])
@@ -511,28 +577,32 @@ func _test_medium_tier_layout_spacing_apertures_and_switch_tether() -> void:
 		_assert_true(door1_h >= 223.0 and door2_h >= 223.0, "M05 seed=%d both timed gate apertures (%.1f, %.1f) must be widened (>= 223)" % [seed_val, door1_h, door2_h])
 
 	# Assert 4: Deterministic replay verification parity on M02, M04, and M05
-	var empty_cmd: Dictionary = {"up": 0.0, "down": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0}
 	for pair in [["M02", 202], ["M04", 204], ["M05", 205]]:
 		var lid: String = str(pair[0])
 		var s_val: int = int(pair[1])
 		var sim = SimState.new()
 		_assert_true(bool(sim.start(lid, s_val, "")["ok"]), "%s manual start" % lid)
-		var guard: int = 0
-		while sim.status == Scoring.STATUS_RUNNING and guard < 7200:
-			sim.step_with_command(empty_cmd)
-			guard += 1
+		_step_manual_to_terminal(sim)
 		var v_res: Dictionary = ScoreVerifier.verify_run(sim.build_verification_record())
 		_assert_eq(str(v_res["verdict"]), ScoreVerifier.RESULT_VERIFIED, "%s replay verification must return VERIFIED: %s" % [lid, str(v_res["reasons"])])
 
 
 func _test_hard_tier_wall_margins_wind_shelter_and_rotated_hover_authority() -> void:
-	# Arrange & Assert 1: Wall-mounted pads (H01, H02, H04, H05) sit inward from extreme viewport edges with generous framing margin
+	# Arrange & Assert 1: Wall-mounted pads (H01, H02, H04, H05) sit inward relative to corridor bounds with backing & framing margin
 	for lid in ["H01", "H02", "H04", "H05"]:
 		for seed_val in [-1, 1, 7, 42]:
 			var lvl: Dictionary = LevelDefinitions.get_level(lid, seed_val)
 			_assert_true(bool(LevelDefinitions.validate_level_invariants(lvl)["ok"]), "%s seed=%d invariants must pass" % [lid, seed_val])
+			_assert_true(_has_obstacle_kind(lvl, "pad_structure"), "%s seed=%d wall pad must have pad_structure backing" % [lid, seed_val])
+			var corr: Dictionary = lvl["corridor"]
+			var c_min_x: float = float(corr["min_x"])
+			var c_max_x: float = float(corr["max_x"])
 			var pad_x: float = float(lvl["pad_x"])
-			_assert_true(absf(pad_x) <= 545.0 and absf(pad_x) >= 475.0, "%s seed=%d wall pad_x=%.1f must sit within inward margin [475..545]" % [lid, seed_val, absf(pad_x)])
+			var pad_ang: float = float(lvl["pad_angle_deg"])
+			if is_equal_approx(pad_ang, 90.0):
+				_assert_true(pad_x >= c_min_x + 260.0 and pad_x <= c_min_x + 480.0, "%s seed=%d left wall pad_x=%.1f must sit within corridor-relative margin" % [lid, seed_val, pad_x])
+			else:
+				_assert_true(pad_x <= c_max_x - 260.0 and pad_x >= c_max_x - 480.0, "%s seed=%d right wall pad_x=%.1f must sit within corridor-relative margin" % [lid, seed_val, pad_x])
 			var bounds: Rect2 = LevelBase.compute_framing_bounds(lvl)
 			if pad_x < 0.0:
 				_assert_true(bounds.position.x <= pad_x - 100.0, "%s framing left bound must keep >= 100 px visual margin past left wall pad" % lid)
@@ -552,13 +622,14 @@ func _test_hard_tier_wall_margins_wind_shelter_and_rotated_hover_authority() -> 
 	_assert_true((h04_wz_cx - h04_wz_r) >= (h04_pad_x + 80.0), "H04 landing wind zone must end >= 80 px short of wall pad face")
 	_assert_true(h04_w_approach.length() > 500.0, "H04 approach wind corridor must remain active away from pad")
 
-	# Assert 3: H05 takeoff wind leaves >= 280 px calm staging corridor before the timed gate
+	# Assert 3: H05 takeoff wind leaves >= 275 px calm staging corridor before the first horizontal gate
 	for seed_val in [305, 1, 7, 42]:
 		var lvl_h05: Dictionary = LevelDefinitions.get_level("H05", seed_val)
 		if str(lvl_h05.get("wind_zone", "")) == "takeoff":
 			var lp_x: float = float(lvl_h05["launch_pad_x"])
 			var wz_r: float = float(lvl_h05["wind_zone_radius"])
-			var g_obs: Dictionary = lvl_h05["obstacles"][0]
+			var h05_hp: Array[Dictionary] = _get_horizontal_gate_pillars(lvl_h05)
+			var g_obs: Dictionary = h05_hp[0]
 			var gate_near_x: float = float(g_obs["center_x"]) - float(g_obs["width"]) * 0.5
 			var calm_staging: float = gate_near_x - (lp_x + wz_r)
 			_assert_true(calm_staging >= 275.0, "H05 seed=%d calm staging pocket before timed gate (%.1f px) must be >= 275 px" % [seed_val, calm_staging])
@@ -585,91 +656,93 @@ func _test_hard_tier_wall_margins_wind_shelter_and_rotated_hover_authority() -> 
 		_assert_true(vy_after > 0.05, "%s at %.0f deg must achieve positive upward climb (vy=%.3f)" % [str(hc["id"]), float(hc["angle_deg"]), vy_after])
 
 	# Assert 5: Deterministic replay verification on H01-H05
-	var idle_cmd: Dictionary = {"up": 0.0, "down": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0}
 	for pair in [["H01", 301], ["H02", 302], ["H03", 303], ["H04", 304], ["H05", 305]]:
 		var sim_v = SimState.new()
 		_assert_true(bool(sim_v.start(str(pair[0]), int(pair[1]), "")["ok"]), "%s verifier start" % str(pair[0]))
-		var guard: int = 0
-		while sim_v.status == Scoring.STATUS_RUNNING and guard < 7200:
-			sim_v.step_with_command(idle_cmd)
-			guard += 1
+		_step_manual_to_terminal(sim_v)
 		var ver_h: Dictionary = ScoreVerifier.verify_run(sim_v.build_verification_record())
 		_assert_eq(str(ver_h["verdict"]), ScoreVerifier.RESULT_VERIFIED, "%s replay verification must return VERIFIED: %s" % [str(pair[0]), str(ver_h["reasons"])])
 
 
 func _test_extra_hard_tier_xh04_staging_and_xh05_wall_pad_clearance() -> void:
-	# Assert 1: XH01-XH03 remain intact with valid invariants
+	# Assert 1: XH01-XH03 pass invariants with their structural archetypes and R4c turret standoff
 	var xh01: Dictionary = LevelDefinitions.get_level("XH01", 401)
 	var xh02: Dictionary = LevelDefinitions.get_level("XH02", 402)
 	var xh03: Dictionary = LevelDefinitions.get_level("XH03", 403)
 	_assert_true(bool(LevelDefinitions.validate_level_invariants(xh01)["ok"]), "XH01 invariants must pass")
 	_assert_true(bool(LevelDefinitions.validate_level_invariants(xh02)["ok"]), "XH02 invariants must pass")
 	_assert_true(bool(LevelDefinitions.validate_level_invariants(xh03)["ok"]), "XH03 invariants must pass")
-	_assert_near(float(xh01["obstacles"][0]["center_x"]), 71.0, 1e-4, "XH01 gate 1 x must remain intact")
-	_assert_near(float(xh02["obstacles"][0]["center_x"]), 95.0, 1e-4, "XH02 gate 1 x must remain intact")
-	var xh03_g0: Dictionary = xh03["obstacles"][0]
+	_assert_true(_has_obstacle_kind(xh01, "cave_roof"), "XH01 must generate cave_roof")
+	_assert_true(_has_obstacle_kind(xh02, "cave_wall"), "XH02 must generate cave_wall")
+	_assert_true(_has_obstacle_kind(xh03, "cave_roof"), "XH03 must generate cave_roof")
+	var xh03_g0: Dictionary = _get_horizontal_gate_pillars(xh03)[0]
 	var xh03_t_clr: float = absf(float(xh03["turrets"][0]["pos_x"]) - float(xh03_g0["center_x"])) - float(xh03_g0["width"]) * 0.5
 	_assert_true(xh03_t_clr >= 65.0, "XH03 turret 1 must clear Gate 1 edge by >= 65 px (got %.1f)" % xh03_t_clr)
 
-	# Assert 2: XH04 shifts amber high-G zone onto gate/exit and moves ceiling turret to exit side across seeds
+	# Assert 2: XH04 (backed 180 deg ceiling pad + high_g + timed door + turret) keeps pre-gate staging & turret standoff across seeds
 	for seed_val in [404, 1, 7, 42]:
 		var xh04: Dictionary = LevelDefinitions.get_level("XH04", seed_val)
 		_assert_true(bool(LevelDefinitions.validate_level_invariants(xh04)["ok"]), "XH04 seed=%d invariants must pass" % seed_val)
-		var g0: Dictionary = xh04["obstacles"][0]
+		_assert_near(float(xh04["pad_angle_deg"]), 180.0, 1e-4, "XH04 seed=%d must use 180 deg ceiling pad" % seed_val)
+		_assert_true(_has_obstacle_kind(xh04, "pad_structure"), "XH04 seed=%d ceiling pad must have pad_structure backing" % seed_val)
+		var g0: Dictionary = _get_horizontal_gate_pillars(xh04)[0]
 		var gate_x: float = float(g0["center_x"])
 		var gate_hw: float = float(g0["width"]) * 0.5
 		var gz: Dictionary = xh04["gravity_zones"][0]
 		var t0: Dictionary = xh04["turrets"][0]
 		_assert_true(float(gz["min_x"]) >= gate_x - 30.0, "XH04 seed=%d high_g min_x=%.1f must stay out of pre-gate staging pocket (gate_x=%.1f)" % [seed_val, float(gz["min_x"]), gate_x])
-		_assert_true(float(gz["max_x"]) > gate_x + gate_hw + 80.0, "XH04 seed=%d high_g max_x=%.1f must cover gate exit" % [seed_val, float(gz["max_x"])])
-		_assert_true(float(t0["pos_x"]) >= gate_x + gate_hw + 85.0, "XH04 seed=%d turret_1 pos_x=%.1f must sit on exit side of timed gate" % [seed_val, float(t0["pos_x"])])
+		_assert_true(absf(float(t0["pos_x"]) - gate_x) >= gate_hw + 65.0, "XH04 seed=%d turret_1 must respect R4c gate standoff" % seed_val)
 
-	# Assert 3: XH05 nudges left wall pad inward, keeps >= 250 px calm stabilization pocket, and separates turrets/gate cleanly
+	# Assert 3: XH05 (backed 90 deg left wall pad + dual_side_inv + 2 turrets + enclosed_vault) keeps R1a/R1c/R4c margins across seeds
 	for seed_val in [405, 1, 7, 42]:
 		var xh05: Dictionary = LevelDefinitions.get_level("XH05", seed_val)
 		_assert_true(bool(LevelDefinitions.validate_level_invariants(xh05)["ok"]), "XH05 seed=%d invariants must pass" % seed_val)
+		_assert_true(_has_obstacle_kind(xh05, "pad_structure"), "XH05 seed=%d wall pad must have pad_structure backing" % seed_val)
+		_assert_true(_has_obstacle_kind(xh05, "cave_roof") and _has_obstacle_kind(xh05, "cave_wall"), "XH05 seed=%d enclosed_vault must generate cave_roof and cave_wall" % seed_val)
+		var corr: Dictionary = xh05["corridor"]
 		var pad_x: float = float(xh05["pad_x"])
-		_assert_true(pad_x >= -545.0 and pad_x <= -485.0, "XH05 seed=%d left wall pad_x=%.1f must be nudged inward [-545..-485]" % [seed_val, pad_x])
-		var g0: Dictionary = xh05["obstacles"][0]
+		_assert_true(pad_x >= float(corr["min_x"]) + 260.0, "XH05 seed=%d left wall pad_x=%.1f must respect corridor-relative R1a margin" % [seed_val, pad_x])
+		var g0: Dictionary = _get_horizontal_gate_pillars(xh05)[0]
 		var gate_x: float = float(g0["center_x"])
 		var gate_hw: float = float(g0["width"]) * 0.5
-		var gz_side: Dictionary = xh05["gravity_zones"][0]
-		var pad_clearance: float = float(gz_side["min_x"]) - pad_x
-		_assert_true(pad_clearance >= 250.0, "XH05 seed=%d wall-pad clearance from purple sideways box (%.1f px) must be >= 250 px" % [seed_val, pad_clearance])
+		for gz in xh05["gravity_zones"]:
+			_assert_true(float(gz["min_x"]) - pad_x >= 185.0, "XH05 seed=%d gz '%s' must keep >= 185 px clearance from left wall pad" % [seed_val, str(gz["id"])])
 		var t1: Dictionary = xh05["turrets"][0]
 		var t2: Dictionary = xh05["turrets"][1]
-		_assert_true(float(t1["pos_x"]) >= pad_x + 250.0 and float(t1["pos_x"]) <= gate_x - gate_hw - 75.0, "XH05 seed=%d exit turret_1 (%.1f) must clear wall pad and gate" % [seed_val, float(t1["pos_x"])])
-		_assert_true(float(t2["pos_x"]) >= gate_x + gate_hw + 85.0, "XH05 seed=%d approach turret_2 (%.1f) must clear timed gate mouth" % [seed_val, float(t2["pos_x"])])
+		_assert_true(absf(float(t1["pos_x"]) - float(t2["pos_x"])) >= 140.0, "XH05 seed=%d turrets must stay >= 140 px apart" % seed_val)
+		_assert_true(absf(float(t1["pos_x"]) - gate_x) >= gate_hw + 65.0 and absf(float(t2["pos_x"]) - gate_x) >= gate_hw + 65.0, "XH05 seed=%d both turrets must clear timed gate mouth" % seed_val)
 		var door: Dictionary = xh05["timed_doors"][0]
-		_assert_true(int(door["open_duration_ticks"]) >= 155, "XH05 timed gate open window must stay fair (>= 155 ticks)")
+		_assert_true(int(door["open_duration_ticks"]) >= 165, "XH05 timed gate open window must stay fair (>= 165 ticks)")
 
 	# Assert 4: Deterministic replay verification on XH01-XH05
-	var idle_cmd: Dictionary = {"up": 0.0, "down": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0}
 	for pair in [["XH01", 401], ["XH02", 402], ["XH03", 403], ["XH04", 404], ["XH05", 405]]:
 		var sim_v = SimState.new()
 		_assert_true(bool(sim_v.start(str(pair[0]), int(pair[1]), "")["ok"]), "%s verifier start" % str(pair[0]))
-		var guard: int = 0
-		while sim_v.status == Scoring.STATUS_RUNNING and guard < 7200:
-			sim_v.step_with_command(idle_cmd)
-			guard += 1
+		_step_manual_to_terminal(sim_v)
 		var ver_xh: Dictionary = ScoreVerifier.verify_run(sim_v.build_verification_record())
 		_assert_eq(str(ver_xh["verdict"]), ScoreVerifier.RESULT_VERIFIED, "%s replay verification must return VERIFIED: %s" % [str(pair[0]), str(ver_xh["reasons"])])
 
 
 func _test_extreme_tier_touchdown_clearance_multi_hazard_and_ex05_fuel() -> void:
-	# Assert 1: All EX01-EX05 pass invariants, shelter landing-zone wind from pads, and keep final approach clearance
+	# Assert 1: All EX01-EX05 pass invariants, shelter landing-zone wind, include pad backing, and keep corridor-relative clearance
 	for lid in ["EX01", "EX02", "EX03", "EX04", "EX05"]:
 		for seed_val in [-1, 1, 7, 42]:
 			var sim = SimState.new()
 			_assert_true(bool(sim.start(lid, seed_val, "")["ok"]), "%s seed=%d start" % [lid, seed_val])
 			var lvl: Dictionary = sim.level
 			_assert_true(bool(LevelDefinitions.validate_level_invariants(lvl)["ok"]), "%s seed=%d invariants" % [lid, seed_val])
+			_assert_true(_has_obstacle_kind(lvl, "pad_structure"), "%s seed=%d directional pad must include pad_structure backing" % [lid, seed_val])
+			var corr: Dictionary = lvl["corridor"]
+			var c_min_x: float = float(corr["min_x"])
+			var c_max_x: float = float(corr["max_x"])
 			var pad_x: float = float(lvl["pad_x"])
 			var pad_y: float = float(lvl["pad_y"])
 			var pad_w: float = float(lvl["pad_width"])
 			var pad_ang: float = float(lvl["pad_angle_deg"])
-			if is_equal_approx(pad_ang, 90.0) or is_equal_approx(pad_ang, 270.0):
-				_assert_true(absf(pad_x) <= 555.0 and absf(pad_x) >= 495.0, "%s seed=%d wall pad_x=%.1f must sit within [495..555]" % [lid, seed_val, absf(pad_x)])
+			if is_equal_approx(pad_ang, 90.0):
+				_assert_true(pad_x >= c_min_x + 260.0 and pad_x <= c_min_x + 480.0, "%s seed=%d left wall pad_x=%.1f must sit within corridor-relative margin" % [lid, seed_val, pad_x])
+			elif is_equal_approx(pad_ang, 270.0):
+				_assert_true(pad_x <= c_max_x - 260.0 and pad_x >= c_max_x - 480.0, "%s seed=%d right wall pad_x=%.1f must sit within corridor-relative margin" % [lid, seed_val, pad_x])
 			if str(lvl.get("wind_zone", "")) == "landing":
 				var w_pad: Vector2 = sim.wind_model.sample_wind(pad_y, 0.0, pad_x)
 				_assert_near(w_pad.length(), 0.0, 1e-4, "%s seed=%d landing wind must be 0.0 N on pad face" % [lid, seed_val])
@@ -681,19 +754,19 @@ func _test_extreme_tier_touchdown_clearance_multi_hazard_and_ex05_fuel() -> void
 				elif is_equal_approx(pad_ang, 180.0):
 					_assert_true(float(gz["max_x"]) <= pad_x - pad_w * 0.5 - 55.0, "%s seed=%d gz '%s' must end >= 55 px left of ceiling pad footprint" % [lid, seed_val, str(gz["id"])])
 
-	# Assert 2: EX03, EX04, EX05 turrets stay cleanly separated (zero stacked crossfire) and gate staging stays clear of heavy gravity
-	for pair in [["EX03", 503], ["EX04", 504], ["EX05", 505]]:
-		var lid: String = str(pair[0])
-		var lvl: Dictionary = LevelDefinitions.get_level(lid, int(pair[1]))
-		var turrets: Array = lvl["turrets"]
-		for i in range(turrets.size()):
-			for j in range(i + 1, turrets.size()):
-				var sep_x: float = absf(float(turrets[i]["pos_x"]) - float(turrets[j]["pos_x"]))
-				_assert_true(sep_x >= 140.0, "%s turrets %d and %d must stay >= 140 px apart horizontally (got %.1f)" % [lid, i + 1, j + 1, sep_x])
+	# Assert 2: EX02-EX05 turrets stay cleanly separated (zero stacked crossfire) across multiple seeds
+	for lid in ["EX02", "EX03", "EX04", "EX05"]:
+		for sv in [-1, 1, 7, 42]:
+			var lvl: Dictionary = LevelDefinitions.get_level(lid, sv)
+			var turrets: Array = lvl["turrets"]
+			for i in range(turrets.size()):
+				for j in range(i + 1, turrets.size()):
+					var sep_x: float = absf(float(turrets[i]["pos_x"]) - float(turrets[j]["pos_x"]))
+					_assert_true(sep_x >= 140.0, "%s seed=%d turrets %d and %d must stay >= 140 px apart horizontally (got %.1f)" % [lid, sv, i + 1, j + 1, sep_x])
 
-	# Assert 3: EX05 fuel budget & Extreme inverted/upright thruster authority
+	# Assert 3: EX05 fuel budget within v2 headroom & Extreme inverted/upright thruster authority
 	var ex05_lvl: Dictionary = LevelDefinitions.get_level("EX05", 505)
-	_assert_true(float(ex05_lvl["initial_fuel"]) >= 300.0 and float(ex05_lvl["initial_fuel"]) <= LevelDefinitions.MAX_INITIAL_FUEL, "EX05 fuel (%.1f) must be >= 300.0 and <= MAX_INITIAL_FUEL" % float(ex05_lvl["initial_fuel"]))
+	_assert_true(float(ex05_lvl["initial_fuel"]) >= 300.0 and float(ex05_lvl["initial_fuel"]) <= LevelDefinitions.MAX_INITIAL_FUEL_V2, "EX05 fuel (%.1f) must be >= 300.0 and <= MAX_INITIAL_FUEL_V2" % float(ex05_lvl["initial_fuel"]))
 
 	# Inverted 180 deg down-thruster climb authority on EX02 (1.70g) and EX04 (1.85g)
 	for pair in [["EX02", 502], ["EX04", 504]]:
@@ -710,14 +783,10 @@ func _test_extreme_tier_touchdown_clearance_multi_hazard_and_ex05_fuel() -> void
 		_assert_true(vy_inv > 0.5, "%s inverted down-thruster must climb cleanly under %.2fg (vy=%.2f)" % [str(pair[0]), float(sim_inv.level["gravity_g"]), vy_inv])
 
 	# Assert 4: Deterministic replay verification on EX01-EX05
-	var idle_cmd: Dictionary = {"up": 0.0, "down": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0}
 	for pair in [["EX01", 501], ["EX02", 502], ["EX03", 503], ["EX04", 504], ["EX05", 505]]:
 		var sim_v = SimState.new()
 		_assert_true(bool(sim_v.start(str(pair[0]), int(pair[1]), "")["ok"]), "%s verifier start" % str(pair[0]))
-		var guard: int = 0
-		while sim_v.status == Scoring.STATUS_RUNNING and guard < 7200:
-			sim_v.step_with_command(idle_cmd)
-			guard += 1
+		_step_manual_to_terminal(sim_v)
 		var ver_ex: Dictionary = ScoreVerifier.verify_run(sim_v.build_verification_record())
 		_assert_eq(str(ver_ex["verdict"]), ScoreVerifier.RESULT_VERIFIED, "%s replay verification must return VERIFIED: %s" % [str(pair[0]), str(ver_ex["reasons"])])
 
@@ -766,12 +835,15 @@ func _test_threat_radar_collision_priority_and_turret_sector_scoping() -> void:
 		sim.step_with_command({"up": 0.0, "down": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0})
 	_assert_eq(sim.active_projectiles.size(), 0, "EX05 turrets must not snipe craft parked outside local engagement radius at the wall pad")
 
-	# Assert 3: EX02 uses 2 proper obstacle gates for its 2 timed doors, and Extra Hard / Extreme open windows are widened
+	# Assert 3: EX02 uses 2 proper horizontal obstacle gates (4 pillars) plus backing/cave structures for its 2 timed doors
 	var ex02: Dictionary = LevelDefinitions.get_level("EX02", 502)
-	_assert_eq(ex02["obstacles"].size(), 4, "EX02 must build 2 full obstacle gates (4 pillars) for its 2 timed doors")
+	var ex02_hp: Array[Dictionary] = _get_horizontal_gate_pillars(ex02)
+	_assert_eq(ex02_hp.size(), 4, "EX02 must build 2 full horizontal obstacle gates (4 pillars) for its 2 timed doors")
+	_assert_true(_has_obstacle_kind(ex02, "pad_structure"), "EX02 ceiling pad must include pad_structure backing")
+	_assert_true(_has_obstacle_kind(ex02, "cave_roof"), "EX02 cave_overhang must include cave_roof")
 	_assert_eq(ex02["timed_doors"].size(), 2, "EX02 must have 2 timed doors")
-	_assert_near(float(ex02["timed_doors"][0]["center_x"]), float(ex02["obstacles"][0]["center_x"]), 1e-4, "EX02 door 1 must align with Gate 1")
-	_assert_near(float(ex02["timed_doors"][1]["center_x"]), float(ex02["obstacles"][2]["center_x"]), 1e-4, "EX02 door 2 must align with Gate 2")
+	_assert_near(float(ex02["timed_doors"][0]["center_x"]), float(ex02_hp[0]["center_x"]), 1e-4, "EX02 door 1 must align with Gate 1")
+	_assert_near(float(ex02["timed_doors"][1]["center_x"]), float(ex02_hp[2]["center_x"]), 1e-4, "EX02 door 2 must align with Gate 2")
 	for d in ex02["timed_doors"]:
 		_assert_true(int(d["open_duration_ticks"]) >= 165, "Extreme timed doors must stay open >= 165 ticks (got %d)" % int(d["open_duration_ticks"]))
 	var xh04: Dictionary = LevelDefinitions.get_level("XH04", 404)
@@ -788,7 +860,7 @@ func _test_all_25_levels_design_ruleset_negative_paths_and_replay_parity() -> vo
 			var inv: Dictionary = LevelDefinitions.validate_level_invariants(lvl)
 			_assert_true(bool(inv["ok"]), "%s seed=%d failed R1-R5 invariants: %s" % [lid, sv, str(inv["errors"])])
 
-	# Negative path: Validator must actively reject synthetic violations of R1c, R2a, R3b, R4c
+	# Negative path: Validator must actively reject synthetic violations of R1c, R2a, R2d, R4c
 	var bad_gz: Dictionary = LevelDefinitions.get_level("EX01", 501).duplicate(true)
 	bad_gz["gravity_zones"][0]["min_x"] = float(bad_gz["pad_x"]) + 20.0
 	var bad_gz_inv: Dictionary = LevelDefinitions.validate_level_invariants(bad_gz)
@@ -804,23 +876,57 @@ func _test_all_25_levels_design_ruleset_negative_paths_and_replay_parity() -> vo
 	var bad_cross_inv: Dictionary = LevelDefinitions.validate_level_invariants(bad_cross)
 	_assert_true(not bool(bad_cross_inv["ok"]), "Validator must reject stacked turret crossfire (R4c)")
 
-	# Determinism & ScoreVerifier VERIFIED parity across all 25 levels
-	var idle_cmd: Dictionary = {"up": 0.0, "down": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0}
+	var bad_cave: Dictionary = LevelDefinitions.get_level("E04", 104).duplicate(true)
+	for obs in bad_cave["obstacles"]:
+		if str(obs.get("gate_kind", "")) == "cave_roof":
+			obs["center_y"] = 180.0
+			obs["height"] = 300.0
+	var bad_cave_inv: Dictionary = LevelDefinitions.validate_level_invariants(bad_cave)
+	_assert_true(not bool(bad_cave_inv["ok"]), "Validator must reject low cave_roof violating R2d navigable clearance")
+
+	var bad_backing: Dictionary = LevelDefinitions.get_level("H01", 301).duplicate(true)
+	for obs in bad_backing["obstacles"]:
+		if str(obs.get("gate_kind", "")) == "pad_structure":
+			obs["center_x"] = float(bad_backing["pad_x"]) + 30.0
+	var bad_backing_inv: Dictionary = LevelDefinitions.validate_level_invariants(bad_backing)
+	_assert_true(not bool(bad_backing_inv["ok"]), "Validator must reject pad_structure protruding into docking lane (R1a/R2d)")
+
+	# Determinism & ScoreVerifier VERIFIED parity across all 25 levels (active liftoff/flight to terminal status)
 	for lid in all_ids:
 		var s_a = SimState.new()
 		var s_b = SimState.new()
 		_assert_true(bool(s_a.start(lid, -1, "")["ok"]), "%s s_a start" % lid)
 		_assert_true(bool(s_b.start(lid, -1, "")["ok"]), "%s s_b start" % lid)
+		var max_steps: int = int(s_a.level.get("max_ticks", 7200)) + 1
 		var guard: int = 0
-		while s_a.status == Scoring.STATUS_RUNNING and guard < 7200:
-			s_a.step_with_command(idle_cmd)
-			s_b.step_with_command(idle_cmd)
+		while s_a.status == Scoring.STATUS_RUNNING and guard < max_steps:
+			var cmd: Dictionary = _sample_replay_probe_cmd(s_a, guard)
+			s_a.step_with_command(cmd)
+			s_b.step_with_command(cmd)
 			guard += 1
 		var sum_a: Dictionary = s_a.get_summary()
 		var sum_b: Dictionary = s_b.get_summary()
 		_assert_eq(str(sum_a["run_hash"]), str(sum_b["run_hash"]), "%s 2-run determinism hash must match" % lid)
 		var ver: Dictionary = ScoreVerifier.verify_run(s_a.build_verification_record())
 		_assert_eq(str(ver["verdict"]), ScoreVerifier.RESULT_VERIFIED, "%s ScoreVerifier must return VERIFIED: %s" % [lid, str(ver["reasons"])])
+
+
+func _sample_replay_probe_cmd(sim: RefCounted, step_idx: int) -> Dictionary:
+	# Liftoff + aggressive tilt/dive probe so launch-pad levels exercise real flight & terminate quickly
+	if bool(sim.level.get("starts_on_launch_pad", false)):
+		if step_idx < 35:
+			return {"up": 1.0, "down": 0.0, "left": 0.0, "right": 1.0, "cw": 1.0, "ccw": 0.0}
+		if step_idx < 140:
+			return {"up": 1.0, "down": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0}
+	return {"up": 0.0, "down": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0}
+
+
+func _step_manual_to_terminal(sim: RefCounted) -> void:
+	var max_steps: int = int(sim.level.get("max_ticks", 7200)) + 1
+	var guard: int = 0
+	while sim.status == Scoring.STATUS_RUNNING and guard < max_steps:
+		sim.step_with_command(_sample_replay_probe_cmd(sim, guard))
+		guard += 1
 
 
 func _test_door_switch_telemetry_threat_radar_and_edge_cases() -> void:
@@ -950,3 +1056,99 @@ func _test_door_switch_telemetry_threat_radar_and_edge_cases() -> void:
 	_assert_true(float(tel_right["lidar_right"]) <= 42.0 + 1e-4, "lidar_right must clamp to corridor max_x (got %.3f)" % float(tel_right["lidar_right"]))
 	_assert_true(float(tel_right["dy_to_pad"]) < 0.0, "Pad must be below craft when craft is above pad_y")
 	_assert_near(float(tel_right["lidar_y"]), float(tel_right["lidar_down"]), 1e-6, "lidar_y must equal lidar_down when dy_to_pad <= 0")
+
+
+func _test_cave_sensor_pad_docking_and_projectile_wall_block_order() -> void:
+	# 1. sample_obstacle_sensor_aero ignores cave_roof & pad_structure and clamps cave_wall gap to overlapping cave_roof
+	var synth_level: Dictionary = {
+		"pad_x": 600.0,
+		"pad_y": 100.0,
+		"pad_width": 120.0,
+		"corridor": {"min_x": -800.0, "max_x": 800.0, "min_y": -100.0, "max_y": 900.0},
+		"terrain_segments": [PackedVector2Array([Vector2(-800.0, 0.0), Vector2(800.0, 0.0)])],
+		"obstacles": [
+			{"id": "roof_1", "center_x": 150.0, "center_y": 700.0, "width": 700.0, "height": 400.0, "gate_kind": "cave_roof"},
+			{"id": "pad_back", "center_x": 620.0, "center_y": 100.0, "width": 40.0, "height": 200.0, "gate_kind": "pad_structure"},
+		],
+	}
+	var sensor_clear: Dictionary = SimState.sample_obstacle_sensor_aero(Vector2(0.0, 250.0), 600.0, synth_level)
+	_assert_near(float(sensor_clear["obstacle_dist"]), 1000.0, 1e-4, "cave_roof and pad_structure alone must not trigger obstacle_dist")
+
+	# Add a cave_wall underneath the cave_roof (wall top = 220, roof bottom = 500 => gap = [220, 500], height = 280, center = 360)
+	var wall_level: Dictionary = synth_level.duplicate(true)
+	wall_level["obstacles"].append(
+		{"id": "wall_1", "center_x": 200.0, "center_y": 110.0, "width": 80.0, "height": 220.0, "gate_kind": "cave_wall"}
+	)
+	var sensor_wall: Dictionary = SimState.sample_obstacle_sensor_aero(Vector2(0.0, 250.0), 600.0, wall_level)
+	_assert_near(float(sensor_wall["obstacle_dist"]), 144.0, 1e-3, "cave_wall ahead must report hull-to-front-face distance (200 - 40 - 16)")
+	_assert_near(float(sensor_wall["obstacle_gap_height"]), 280.0, 1e-3, "cave_wall gap ceiling must clamp to overlapping cave_roof bottom (500 - 220)")
+	_assert_near(float(sensor_wall["obstacle_gap_dy"]), 110.0, 1e-3, "cave_wall gap_dy must target mid-gap 360 from craft y=250")
+
+	# 2. Directional 180-deg ceiling & 90/270-deg wall pad docking succeeds even with pad_structure flush behind the pad
+	for pair in [["H03", 303], ["H01", 301], ["H02", 302]]:
+		var lid: String = str(pair[0])
+		var s_val: int = int(pair[1])
+		var sim = SimState.new()
+		_assert_true(bool(sim.start(lid, s_val, "")["ok"]), "%s start for pad_structure docking test" % lid)
+		sim.wind_model.configure("calm", s_val, lid, {})
+		sim.liftoff_state = Scoring.LIFTOFF_CLEARED
+		var p_ang: float = float(sim.level.get("pad_angle_deg", 0.0))
+		var p_n: Vector2 = HazardSim.get_pad_normal(p_ang)
+		var p_c := Vector2(float(sim.level["pad_x"]), float(sim.level["pad_y"]))
+		var half_n: float = SimState.LANDER_HALF_HEIGHT if is_equal_approx(p_ang, 180.0) else SimState.LANDER_HALF_WIDTH
+		# Place craft slightly embedded into contact band (even past the 2px margin) moving gently into pad face
+		sim.godot_pos = SimState.aero_to_godot_pos(p_c + p_n * (half_n - 1.5))
+		var approach_vel: Vector2 = -p_n * 1.2
+		sim.godot_vel = Vector2(approach_vel.x, -approach_vel.y)
+		sim.godot_rot = deg_to_rad(Scoring.wrap_angle_deg(p_ang))
+		sim.godot_ang_vel = 0.0
+		sim.tick = 120
+		sim.fuel = sim.initial_fuel * 0.80
+		var st: String = sim.step_with_command({"up": 0.0, "down": 0.0, "left": 0.0, "right": 0.0, "cw": 0.0, "ccw": 0.0})
+		_assert_eq(st, Scoring.STATUS_LANDED, "%s directional pad docking must not be stolen by pad_structure" % lid)
+		_assert_near(sim.hull_damage, 0.0, 1e-5, "%s gentle directional docking must take 0 damage" % lid)
+
+	# 3. Turret projectile colliding with obstacle, closed door, or terrain on the same tick as lander AABB must despawn without dealing damage
+	var block_level: Dictionary = {
+		"corridor": {"min_x": -800.0, "max_x": 800.0, "min_y": -100.0, "max_y": 900.0},
+		"terrain_segments": [[Vector2(-800.0, 50.0), Vector2(800.0, 50.0)]],
+		"obstacles": [
+			{"id": "shield_wall", "center_x": 100.0, "center_y": 200.0, "width": 40.0, "height": 200.0, "gate_kind": "cave_wall"},
+		],
+		"turrets": [],
+		"timed_doors": [],
+	}
+	var empty_turrets: Array[Dictionary] = []
+	var empty_doors: Array[Dictionary] = []
+	var shot_into_wall: Array[Dictionary] = [
+		{"x": 115.0, "y": 200.0, "vx": 0.0, "vy": 0.0, "radius": 6.0, "damage": 25.0, "age_ticks": 0, "max_lifetime_ticks": 100},
+	]
+	var wall_res: Dictionary = HazardSim.step_turrets_and_projectiles(
+		shot_into_wall, block_level, 0, 1.0 / 60.0,
+		Vector2(130.0, 200.0), SimState.LANDER_HALF_WIDTH, SimState.LANDER_HALF_HEIGHT, empty_doors, empty_turrets
+	)
+	_assert_near(float(wall_res["damage_dealt"]), 0.0, 1e-6, "Shot blocked by obstacle must deal 0 damage even when overlapping lander")
+	_assert_eq(wall_res["projectiles"].size(), 0, "Shot blocked by obstacle must despawn")
+
+	var closed_doors: Array[Dictionary] = [
+		{"id": "d1", "center_x": 300.0, "center_y": 200.0, "width": 24.0, "height": 180.0},
+	]
+	var shot_into_door: Array[Dictionary] = [
+		{"x": 308.0, "y": 200.0, "vx": 0.0, "vy": 0.0, "radius": 6.0, "damage": 25.0, "age_ticks": 0, "max_lifetime_ticks": 100},
+	]
+	var door_res: Dictionary = HazardSim.step_turrets_and_projectiles(
+		shot_into_door, block_level, 0, 1.0 / 60.0,
+		Vector2(322.0, 200.0), SimState.LANDER_HALF_WIDTH, SimState.LANDER_HALF_HEIGHT, closed_doors, empty_turrets
+	)
+	_assert_near(float(door_res["damage_dealt"]), 0.0, 1e-6, "Shot blocked by closed door must deal 0 damage even when overlapping lander")
+	_assert_eq(door_res["projectiles"].size(), 0, "Shot blocked by closed door must despawn")
+
+	var shot_into_terrain: Array[Dictionary] = [
+		{"x": 450.0, "y": 54.0, "vx": 0.0, "vy": 0.0, "radius": 6.0, "damage": 25.0, "age_ticks": 0, "max_lifetime_ticks": 100},
+	]
+	var terr_res: Dictionary = HazardSim.step_turrets_and_projectiles(
+		shot_into_terrain, block_level, 0, 1.0 / 60.0,
+		Vector2(450.0, 68.0), SimState.LANDER_HALF_WIDTH, SimState.LANDER_HALF_HEIGHT, empty_doors, empty_turrets
+	)
+	_assert_near(float(terr_res["damage_dealt"]), 0.0, 1e-6, "Shot blocked by terrain must deal 0 damage even when overlapping lander")
+	_assert_eq(terr_res["projectiles"].size(), 0, "Shot blocked by terrain must despawn")

@@ -500,6 +500,11 @@ static func build_submission_payload(
 	handle: String,
 	user_id: String
 ) -> Dictionary:
+	if bool(sim_summary.get("is_sandbox", false)) or bool(replay_record.get("is_sandbox", false)):
+		return {
+			"ok": false,
+			"error": "Sandbox runs are unranked and cannot be submitted to the leaderboard.",
+		}
 	var run_status: String = str(sim_summary.get("status", "")).strip_edges().to_upper()
 	if run_status != Scoring.STATUS_LANDED:
 		return {
@@ -527,7 +532,8 @@ static func build_submission_payload(
 	if run_seed < 0:
 		return {"ok": false, "error": "Cannot build submission: invalid negative seed."}
 
-	var cap_mask: int = int(sim_summary.get("capability_mask", replay_record.get("capability_mask", CapabilityCatalog.ALL_MASK)))
+	var default_mask: int = CapabilityCatalog.DEFAULT_MASK if LevelDefinitions.is_v2_level(canonical_id) else CapabilityCatalog.ALL_MASK
+	var cap_mask: int = int(sim_summary.get("capability_mask", replay_record.get("capability_mask", default_mask)))
 	if not CapabilityCatalog.is_valid_mask(cap_mask):
 		return {"ok": false, "error": "Cannot build submission: invalid capability_mask %d." % cap_mask}
 

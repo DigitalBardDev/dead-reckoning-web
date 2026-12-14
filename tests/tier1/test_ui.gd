@@ -33,12 +33,14 @@ func run_all(tree_root: Window = null) -> Dictionary:
 	_run_test("debug_terminal_preserves_early_flight_logs", func(): _test_debug_terminal_preserves_early_flight_logs(tree_root))
 	_run_test("web_bridge_qa_contract_and_negative_paths", _test_web_bridge_qa_contract_and_negative_paths)
 	_run_test("run_receipt_formatting_parsing_and_negative_paths", _test_run_receipt_formatting_parsing_and_negative_paths)
+	_run_test("receipt_dr1_rough_landing_v2_fuel_and_schema", _test_receipt_dr1_rough_landing_v2_fuel_and_schema)
 	_run_test("personal_bests_save_load_ranking_and_corrupt_recovery", _test_personal_bests_save_load_ranking_and_corrupt_recovery)
 	_run_test("main_ui_receipt_copy_inline_verify_load_and_pb", func(): _test_main_ui_receipt_copy_inline_verify_load_and_pb(tree_root))
 	_run_test("main_ui_mounts_wires_qa_bridge_and_verifies_run", func(): _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root))
 	_run_test("pass1_hud_layout_drawers_and_readability", func(): _test_pass1_hud_layout_drawers_and_readability(tree_root))
 	_run_test("pass2_bottom_bar_editor_ergonomics_and_modals", func(): _test_pass2_bottom_bar_editor_ergonomics_and_modals(tree_root))
 	_run_test("pass3_procedural_starfield_and_hazard_visuals", func(): _test_pass3_procedural_starfield_and_hazard_visuals(tree_root))
+	_run_test("step3_cave_turret_corridor_visuals_and_1152_layout", func(): _test_step3_cave_turret_corridor_visuals_and_1152_layout(tree_root))
 
 	return {
 		"tests_run": _tests_run,
@@ -534,8 +536,8 @@ func _test_run_receipt_formatting_parsing_and_negative_paths() -> void:
 	_assert_true(receipt.contains("level_id: triple_gate"), "Receipt must include level_id")
 	_assert_true(receipt.contains("seed: 4049"), "Receipt must include seed")
 	_assert_true(receipt.contains("ticks: 3809"), "Receipt must include tick count")
-	_assert_true(receipt.contains("fuel: 179.40 / 252.00"), "Receipt must include fuel remaining and initial fuel")
-	_assert_true(receipt.contains("hull_damage: 0.00%"), "Receipt must include hull damage")
+	_assert_true(receipt.contains("fuel: 179.4000 / 252.0000"), "Receipt must include fuel remaining and initial fuel")
+	_assert_true(receipt.contains("hull_damage: 0.0000%"), "Receipt must include hull damage")
 	_assert_true(receipt.contains("score: 650 / 1000"), "Receipt must include score")
 	_assert_true(receipt.contains("verification: VERIFIED"), "Receipt must include verification status")
 
@@ -570,6 +572,56 @@ func _test_run_receipt_formatting_parsing_and_negative_paths() -> void:
 	_assert_true(not bad_overflow_bare["ok"], "64-bit integer overflow bare seed must fail parse")
 	_assert_true(not bad_overflow_pair["ok"], "64-bit integer overflow pair seed must fail parse")
 	_assert_true(seed_zero_pair["ok"] and int(seed_zero_pair["seed"]) == 0, "Seed 0 must parse validly")
+
+
+func _test_receipt_dr1_rough_landing_v2_fuel_and_schema() -> void:
+	# Arrange: v2 EX05 rough landing with 700.0 fuel cap and omitted capability_mask
+	var full_hash: String = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	var summary: Dictionary = {
+		"level_id": "EX05",
+		"seed": 505,
+		"mode": "autopilot",
+		"status": Scoring.STATUS_LANDED,
+		"display_status": "ROUGH LANDING",
+		"tick": 2400,
+		"fuel_remaining": 312.3456,
+		"initial_fuel": 700.0,
+		"hull_damage": 4.25,
+		"score": 710,
+		"run_hash": full_hash,
+	}
+	var receipt: String = RunReceipt.format_receipt(summary, {"verdict": ScoreVerifier.RESULT_VERIFIED})
+
+	# Assert 1: Canonical status LANDED (never ROUGH LANDING), 4-decimal precision, and v2 DEFAULT_MASK=1
+	_assert_true(receipt.contains("status: LANDED"), "Receipt must emit canonical status LANDED for rough landings")
+	_assert_true(not receipt.contains("status: ROUGH LANDING"), "Receipt must not emit display_status ROUGH LANDING")
+	_assert_true(receipt.contains("fuel: 312.3456 / 700.0000"), "Receipt must format fuel with 4 decimals and support 700.0 v2 cap")
+	_assert_true(receipt.contains("hull_damage: 4.2500%"), "Receipt must format hull_damage with 4 decimals")
+	_assert_true(receipt.contains("capability_mask: 1 "), "v2 receipt with omitted capability_mask must default to DEFAULT_MASK (1)")
+
+	# Assert 2: Round-trip parse validates [DR1], normalizes ROUGH LANDING, accepts 700.0 fuel, rejects >700.0 and bad version
+	var parsed: Dictionary = RunReceipt.parse_receipt_or_seed(receipt, "E01")
+	_assert_true(bool(parsed["ok"]), "v2 EX05 receipt with 700.0 fuel must round-trip parse cleanly")
+	_assert_eq(str(parsed.get("status", "")), "LANDED", "Parsed receipt status must be LANDED")
+	_assert_eq(int(parsed.get("capability_mask", -1)), 1, "Parsed v2 receipt capability_mask must be 1")
+
+	var rough_raw: String = receipt.replace("status: LANDED", "status: ROUGH LANDING")
+	var parsed_rough: Dictionary = RunReceipt.parse_receipt_or_seed(rough_raw, "E01")
+	_assert_true(bool(parsed_rough["ok"]) and str(parsed_rough.get("status", "")) == "LANDED", "Parser must normalize ROUGH LANDING to LANDED")
+
+	var bad_ver: Dictionary = RunReceipt.parse_receipt_or_seed(receipt.replace("[DR1]", "[DR9]"), "E01")
+	_assert_true(not bool(bad_ver["ok"]), "Parser must reject unsupported receipt version header [DR9]")
+
+	var over_fuel: Dictionary = RunReceipt.parse_receipt_or_seed(receipt.replace("312.3456 / 700.0000", "312.3456 / 701.0000"), "E01")
+	_assert_true(not bool(over_fuel["ok"]), "Parser must reject v2 initial_fuel exceeding MAX_INITIAL_FUEL_V2 (700.0)")
+
+	# Assert 3: Consistent schema including capability_mask across seed and challenge parse branches
+	var seed_v2: Dictionary = RunReceipt.parse_receipt_or_seed("101", "E01")
+	var chal_v2: Dictionary = RunReceipt.parse_receipt_or_seed("E01:101", "E01")
+	var chal_v1: Dictionary = RunReceipt.parse_receipt_or_seed("triple_gate:4049", "E01")
+	_assert_true(seed_v2.has("capability_mask") and int(seed_v2["capability_mask"]) == 1, "v2 seed parse branch must include DEFAULT_MASK")
+	_assert_true(chal_v2.has("capability_mask") and int(chal_v2["capability_mask"]) == 1, "v2 challenge parse branch must include DEFAULT_MASK")
+	_assert_true(chal_v1.has("capability_mask") and int(chal_v1["capability_mask"]) == 255, "v1 challenge parse branch must preserve ALL_MASK")
 
 
 func _test_personal_bests_save_load_ranking_and_corrupt_recovery() -> void:
@@ -1071,6 +1123,121 @@ func _test_pass3_procedural_starfield_and_hazard_visuals(tree_root: Window) -> v
 	_assert_true(turret_vis_count >= 1, "EX05 turrets must mount TurretEmplacementVisual")
 	_assert_true(max_telegraph_charge > 0.7, "TurretEmplacementVisual must telegraph firing charge before firing tick (got %.2f)" % max_telegraph_charge)
 	_assert_true(has_switch_beacon, "M02 SwitchTrigger must mount SwitchBeaconVisual and SwitchTether")
+
+	# Teardown
+	if tree_root != null:
+		tree_root.remove_child(ui)
+	ui.free()
+	_remove_user_file(tmp_save)
+
+
+func _test_step3_cave_turret_corridor_visuals_and_1152_layout(tree_root: Window) -> void:
+	# Arrange
+	var tmp_save: String = "user://test_tier1_step3_visuals_layout_save_v2.json"
+	_remove_user_file(tmp_save)
+	var ui: Control = MainUiScene.instantiate()
+	_assert_true(ui != null, "MainUi must instantiate for Step 3 test")
+	if ui == null:
+		return
+	ui.set_save_v2_path(tmp_save)
+	if tree_root != null:
+		tree_root.add_child(ui)
+
+	var ctrl: Node2D = ui.get_simulation_controller()
+	var hud: Control = ui.get_flight_hud()
+
+	# Act 1: Inspect EX05 structural visuals, turret engagement zones, wind column height, and corridor rails
+	ui.set_sandbox_unlock_active(true)
+	_assert_true(ui.select_v2_level("EX05", 505), "EX05 must select cleanly under sandbox unlock")
+	var ex05_cfg: Dictionary = ctrl.get_level_config()
+	var ex05_corr: Dictionary = ex05_cfg["corridor"]
+	var ex05_node: Node2D = ctrl._level_node
+
+	var seen_kinds: Dictionary = {}
+	var turret_zone_count: int = 0
+	var turret_zone_range_ok: bool = true
+	var turret_zone_z_ok: bool = true
+	if ex05_node != null:
+		for child in ex05_node.get_children():
+			if child.name.begins_with("Obstacle_"):
+				var pv = child.get_node_or_null("ObstaclePanelVisual")
+				if pv != null:
+					seen_kinds[str(pv.gate_kind)] = true
+			elif child.name.begins_with("Turret_"):
+				var zv = child.get_node_or_null("TurretZoneVisual")
+				var ev = child.get_node_or_null("TurretEmplacementVisual")
+				if zv != null and ev != null:
+					turret_zone_count += 1
+					if absf(float(zv.engage_range) - float(ev.engage_range)) > 1e-4 or float(zv.engage_range) < 200.0:
+						turret_zone_range_ok = false
+					if zv.z_as_relative or zv.z_index >= 0:
+						turret_zone_z_ok = false
+
+	var wind_overlay = ex05_node.get_node_or_null("WindZoneOverlay") if ex05_node != null else null
+	var bounds_overlay = ex05_node.get_node_or_null("CorridorBoundsOverlay") if ex05_node != null else null
+	var framing: Rect2 = LevelBaseScript.compute_framing_bounds(ex05_cfg)
+
+	# Assert 1: Visual differentiation, turret engagement range & z-order, wind column height, corridor bounds
+	_assert_true(seen_kinds.has("horizontal"), "EX05 must render horizontal gate pillars")
+	_assert_true(seen_kinds.has("cave_roof"), "EX05 must render cave_roof rock overhang")
+	_assert_true(seen_kinds.has("cave_wall"), "EX05 must render cave_wall cavern baffle")
+	_assert_true(seen_kinds.has("pad_structure"), "EX05 must render pad_structure directional pad backing")
+	_assert_true(turret_zone_count >= 3, "EX05 must mount full-range TurretZoneVisual on all 3 turrets (got %d)" % turret_zone_count)
+	_assert_true(turret_zone_range_ok, "TurretZoneVisual engage_range must match turret config (>= 200 px)")
+	_assert_true(turret_zone_z_ok, "TurretZoneVisual must render behind lander/projectiles (z_as_relative=false, z_index < 0)")
+	_assert_true(wind_overlay != null, "EX05 must mount WindZoneOverlay")
+	if wind_overlay != null:
+		_assert_true(absf(float(wind_overlay.top_y) - (-float(ex05_corr["max_y"]))) <= 1e-4, "WindZoneOverlay top_y must match -corridor.max_y")
+	_assert_true(bounds_overlay != null, "Level must mount CorridorBoundsOverlay")
+	if bounds_overlay != null:
+		_assert_true(absf(float(bounds_overlay.max_y) - float(ex05_corr["max_y"])) <= 1e-4, "CorridorBoundsOverlay max_y must match corridor.max_y")
+	_assert_true(framing.position.y <= -float(ex05_corr["max_y"]), "Framing bounds must include corridor ceiling rail in pre-launch overview")
+
+	# Act 2: HUD proximity edge warning during active flight vs. preview/reset
+	var safe_tel: Dictionary = {"pos_x": 0.0, "pos_y": 300.0, "altitude": 250.0, "vx": 0.0, "vy": 0.0, "angle": 0.0, "fuel": 200.0, "hull_damage": 0.0, "tick": 10}
+	var ceil_tel: Dictionary = safe_tel.duplicate()
+	ceil_tel["pos_y"] = float(ex05_corr["max_y"]) - 45.0
+	var left_tel: Dictionary = safe_tel.duplicate()
+	left_tel["pos_x"] = float(ex05_corr["min_x"]) + 50.0
+	var right_tel: Dictionary = safe_tel.duplicate()
+	right_tel["pos_x"] = float(ex05_corr["max_x"]) - 40.0
+
+	hud.update_telemetry(ceil_tel, ex05_cfg, "MANUAL", 300.0, "GRAV: ↓ 1.9g", "WIND: CALM", "CLEARED", "", false)
+	var warn_idle: Dictionary = hud.get_edge_warning_state()
+	hud.update_telemetry(ceil_tel, ex05_cfg, "MANUAL", 300.0, "GRAV: ↓ 1.9g", "WIND: CALM", "CLEARED", "", true)
+	var warn_ceil: Dictionary = hud.get_edge_warning_state()
+	hud.update_telemetry(left_tel, ex05_cfg, "MANUAL", 300.0, "GRAV: ↓ 1.9g", "WIND: CALM", "CLEARED", "", true)
+	var warn_left: Dictionary = hud.get_edge_warning_state()
+	hud.update_telemetry(right_tel, ex05_cfg, "MANUAL", 300.0, "GRAV: ↓ 1.9g", "WIND: CALM", "CLEARED", "", true)
+	var warn_right: Dictionary = hud.get_edge_warning_state()
+	hud.update_telemetry(safe_tel, ex05_cfg, "MANUAL", 300.0, "GRAV: ↓ 1.9g", "WIND: CALM", "CLEARED", "", true)
+	var warn_safe: Dictionary = hud.get_edge_warning_state()
+
+	_assert_true(not bool(warn_idle["visible"]), "Edge warning must stay hidden outside active flight")
+	_assert_true(bool(warn_ceil["visible"]) and str(warn_ceil["text"]).contains("CEILING LIMIT"), "Ceiling proximity must display CEILING LIMIT warning")
+	_assert_true(bool(warn_left["visible"]) and str(warn_left["text"]).contains("LEFT CORRIDOR EDGE"), "Left wall proximity must display LEFT CORRIDOR EDGE warning")
+	_assert_true(bool(warn_right["visible"]) and str(warn_right["text"]).contains("RIGHT CORRIDOR EDGE"), "Right wall proximity must display RIGHT CORRIDOR EDGE warning")
+	_assert_true(not bool(warn_safe["visible"]), "Returning inside safe corridor margin must clear edge warning")
+
+	# Act 3: Verify zero right-edge clipping at 1152x648 across all 4 states (Normal/SANDBOX x Editor collapsed/expanded)
+	var top_bar_panel: Control = ui.find_child("TopCommandBar", true, false) as Control
+	var util_bar_panel: Control = ui.find_child("MissionUtilityBar", true, false) as Control
+	var status_bar_panel: Control = ui.find_child("MissionStatusBar", true, false) as Control
+	_assert_true(top_bar_panel != null and util_bar_panel != null and status_bar_panel != null, "All 3 chrome bars must exist")
+	if top_bar_panel != null and util_bar_panel != null and status_bar_panel != null:
+		for sb_mode in [false, true]:
+			ui.set_sandbox_unlock_active(sb_mode)
+			if sb_mode:
+				ui.select_v2_level("EX05", 505)
+			for ed_open in [false, true]:
+				ui.set_editor_open(ed_open)
+				var tag: String = "sandbox=%s editor=%s" % [str(sb_mode), str(ed_open)]
+				var top_min_w: float = top_bar_panel.get_combined_minimum_size().x
+				var util_min_w: float = util_bar_panel.get_combined_minimum_size().x
+				var status_min_w: float = status_bar_panel.get_combined_minimum_size().x
+				_assert_true(top_min_w <= 1152.0, "TopCommandBar min width %.1f must fit <= 1152 (%s)" % [top_min_w, tag])
+				_assert_true(util_min_w <= 1152.0, "MissionUtilityBar min width %.1f must fit <= 1152 (%s)" % [util_min_w, tag])
+				_assert_true(status_min_w <= 1152.0, "MissionStatusBar min width %.1f must fit <= 1152 (%s)" % [status_min_w, tag])
 
 	# Teardown
 	if tree_root != null:

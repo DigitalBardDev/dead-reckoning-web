@@ -66,7 +66,7 @@ static func verify_run(report: Dictionary) -> Dictionary:
 	var reported_score: int = int(score_parsed["value"])
 	var reported_tick: int = int(tick_parsed["value"])
 
-	var cap_mask: int = CapabilityCatalog.ALL_MASK
+	var cap_mask: int = CapabilityCatalog.DEFAULT_MASK if LevelDefinitions.is_v2_level(level_id) else CapabilityCatalog.ALL_MASK
 	if report.has("capability_mask"):
 		var cap_parsed: Dictionary = _parse_strict_int(report["capability_mask"])
 		if not cap_parsed["ok"]:

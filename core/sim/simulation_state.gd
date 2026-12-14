@@ -393,11 +393,12 @@ static func sample_obstacle_sensor_aero(aero_pos: Vector2, dx_to_pad: float, p_l
 
 	var nearest_dist: float = LIDAR_MAX_RANGE + 1.0
 	var nearest_col_x: float = 0.0
+	var nearest_col_hw: float = 24.0
 	var found: bool = false
 
 	for obs in obstacles:
 		var gkind: String = str(obs.get("gate_kind", "horizontal"))
-		if gkind == "vertical" or gkind == "vertical_wall":
+		if gkind != "horizontal" and gkind != "cave_wall":
 			continue
 		var cx: float = float(obs["center_x"])
 		var ohw: float = float(obs["width"]) * 0.5
@@ -421,6 +422,7 @@ static func sample_obstacle_sensor_aero(aero_pos: Vector2, dx_to_pad: float, p_l
 		if dist <= LIDAR_MAX_RANGE and dist < nearest_dist:
 			nearest_dist = dist
 			nearest_col_x = cx
+			nearest_col_hw = ohw
 			found = true
 
 	if not found:
@@ -432,13 +434,21 @@ static func sample_obstacle_sensor_aero(aero_pos: Vector2, dx_to_pad: float, p_l
 		}
 
 	# Collect vertical obstacle intervals belonging to the nearest upcoming obstacle column.
+	var col_left: float = nearest_col_x - nearest_col_hw
+	var col_right: float = nearest_col_x + nearest_col_hw
 	var blocked: Array[Vector2] = []
 	for obs in obstacles:
 		var gkind: String = str(obs.get("gate_kind", "horizontal"))
-		if gkind == "vertical" or gkind == "vertical_wall":
+		if gkind == "pad_structure" or gkind == "vertical" or gkind == "vertical_wall":
 			continue
 		var cx: float = float(obs["center_x"])
-		if absf(cx - nearest_col_x) <= 24.0:
+		var ohw: float = float(obs["width"]) * 0.5
+		var matches_col: bool = false
+		if gkind == "cave_roof":
+			matches_col = (cx + ohw) >= col_left and (cx - ohw) <= col_right
+		elif absf(cx - nearest_col_x) <= 24.0:
+			matches_col = true
+		if matches_col:
 			var cy: float = float(obs["center_y"])
 			var ohh: float = float(obs["height"]) * 0.5
 			blocked.append(Vector2(cy - ohh, cy + ohh))
@@ -854,8 +864,49 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 		LANDER_HALF_HEIGHT
 	)
 
-	# Obstacle & closed timed-door collision check (always active, even prior to full liftoff clearance).
+	# Closed timed-door obstacles for this tick.
 	var closed_doors: Array[Dictionary] = HazardSim.get_closed_door_obstacles(level, tick, door_trigger_ticks)
+
+	# Directional landing pad contact (90 deg left wall, 180 deg ceiling, 270 deg right wall)
+	# evaluated BEFORE obstacle overlap so pad_structure backing behind directional pads never steals valid touchdowns.
+	var is_floor_pad: bool = is_equal_approx(HazardSim.get_pad_angle_deg(level), 0.0)
+	if not is_floor_pad:
+		var dir_pad: Dictionary = HazardSim.evaluate_directional_pad_contact(
+			aero_pos,
+			aero_vel,
+			angle_deg,
+			fuel,
+			initial_fuel,
+			hull_damage,
+			tick,
+			last_off_pad_hit_tick,
+			liftoff_state,
+			level,
+			LANDER_HALF_WIDTH,
+			LANDER_HALF_HEIGHT
+		)
+		if bool(dir_pad.get("contact", false)):
+			godot_pos = aero_to_godot_pos(dir_pad["aero_pos"])
+			var out_vel: Vector2 = dir_pad["aero_vel"]
+			godot_vel = Vector2(out_vel.x, -out_vel.y)
+			hull_damage = float(dir_pad["hull_damage"])
+			last_off_pad_hit_tick = int(dir_pad["last_hit_tick"])
+			if bool(dir_pad.get("terminal", false)):
+				status = str(dir_pad["status"])
+				score = int(dir_pad["score"])
+				if status == Scoring.STATUS_LANDED:
+					touchdown_v_tangent = float(dir_pad.get("touchdown_v_tangent", 0.0))
+					touchdown_v_normal = float(dir_pad.get("touchdown_v_normal", 0.0))
+					touchdown_rel_angle = float(dir_pad.get("touchdown_rel_angle", 0.0))
+					pad_tangent_offset = float(dir_pad.get("pad_tangent_offset", 0.0))
+				godot_ang_vel = 0.0
+				return status
+			if _step_turrets_if_active(godot_to_aero_pos(godot_pos), closed_doors):
+				return status
+			tick += 1
+			return _apply_post_step_corridor_or_timeout()
+
+	# Obstacle & closed timed-door collision check (always active, even prior to full liftoff clearance).
 	var obs_hit: Dictionary = check_obstacle_overlap(aero_pos, level, closed_doors)
 	if obs_hit["hit"]:
 		var obs: Dictionary = obs_hit["obstacle"]
@@ -898,42 +949,6 @@ func _step_with_telemetry(raw_cmd: Dictionary, tel: Dictionary) -> String:
 	# Deterministic slowly aiming auto-turrets & projectiles.
 	if _step_turrets_if_active(aero_pos, closed_doors):
 		return status
-
-	# Directional landing pad contact (90 deg left wall, 180 deg ceiling, 270 deg right wall).
-	var is_floor_pad: bool = is_equal_approx(HazardSim.get_pad_angle_deg(level), 0.0)
-	if not is_floor_pad:
-		var dir_pad: Dictionary = HazardSim.evaluate_directional_pad_contact(
-			aero_pos,
-			aero_vel,
-			angle_deg,
-			fuel,
-			initial_fuel,
-			hull_damage,
-			tick,
-			last_off_pad_hit_tick,
-			liftoff_state,
-			level,
-			LANDER_HALF_WIDTH,
-			LANDER_HALF_HEIGHT
-		)
-		if bool(dir_pad.get("contact", false)):
-			godot_pos = aero_to_godot_pos(dir_pad["aero_pos"])
-			var out_vel: Vector2 = dir_pad["aero_vel"]
-			godot_vel = Vector2(out_vel.x, -out_vel.y)
-			hull_damage = float(dir_pad["hull_damage"])
-			last_off_pad_hit_tick = int(dir_pad["last_hit_tick"])
-			if bool(dir_pad.get("terminal", false)):
-				status = str(dir_pad["status"])
-				score = int(dir_pad["score"])
-				if status == Scoring.STATUS_LANDED:
-					touchdown_v_tangent = float(dir_pad.get("touchdown_v_tangent", 0.0))
-					touchdown_v_normal = float(dir_pad.get("touchdown_v_normal", 0.0))
-					touchdown_rel_angle = float(dir_pad.get("touchdown_rel_angle", 0.0))
-					pad_tangent_offset = float(dir_pad.get("pad_tangent_offset", 0.0))
-				godot_ang_vel = 0.0
-				return status
-			tick += 1
-			return _apply_post_step_corridor_or_timeout()
 
 	# Terrain / pad / launch-pad surface contact check at lander foot elevation.
 	var surface_y: float = sample_terrain_height_at(aero_pos.x, level)

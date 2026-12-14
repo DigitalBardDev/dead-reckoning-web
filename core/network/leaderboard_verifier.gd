@@ -40,7 +40,9 @@ static func verify_row_locally(row: Dictionary) -> Dictionary:
 		return {"verified": false, "verification_status": "rejected", "reasons": reasons, "replayed": {}}
 
 	var run_seed: int = int(row.get("seed", -1))
-	var cap_mask: int = int(row.get("capability_mask", CapabilityCatalog.ALL_MASK))
+	var default_mask: int = CapabilityCatalog.DEFAULT_MASK if LevelDefinitions.is_v2_level(canonical_id) else CapabilityCatalog.ALL_MASK
+	var raw_cap: Variant = row.get("capability_mask", null)
+	var cap_mask: int = default_mask if raw_cap == null else int(raw_cap)
 	var reported_score: int = int(row.get("score", -1))
 	var reported_ticks: int = int(row.get("ticks_elapsed", -1))
 	var reported_hash: String = str(row.get("run_hash", "")).strip_edges()

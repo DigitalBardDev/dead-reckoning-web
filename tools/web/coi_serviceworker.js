@@ -68,6 +68,20 @@
     return;
   }
 
+  // Skip registration when embedded inside a cross-origin iframe where
+  // cross-origin isolation cannot be established by a nested service worker.
+  var isCrossOriginIframe = false;
+  try {
+    if (window.self !== window.top && window.top.location.origin !== window.location.origin) {
+      isCrossOriginIframe = true;
+    }
+  } catch (_err) {
+    isCrossOriginIframe = true;
+  }
+  if (isCrossOriginIframe) {
+    return;
+  }
+
   var scriptEl = document.currentScript;
   var swUrl = scriptEl && scriptEl.src ? scriptEl.src : "./coi-serviceworker.js";
 
@@ -78,7 +92,8 @@
       }
       window.sessionStorage.setItem("dr_coi_reloaded", "1");
     } catch (_err) {
-      /* Proceed without sessionStorage guard if storage is unavailable. */
+      /* Bail out cleanly if sessionStorage is unavailable to avoid infinite reloads. */
+      return;
     }
     window.location.reload();
   };

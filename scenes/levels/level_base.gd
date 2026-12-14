@@ -160,16 +160,236 @@ class GravityZoneVisual extends Node2D:
 			d += step
 
 
-class ObstaclePanelVisual extends Node2D:
-	var size_wh: Vector2 = Vector2(40.0, 120.0)
-	var is_vgate: bool = false
+class CorridorBoundsVisual extends Node2D:
+	var min_x: float = -900.0
+	var max_x: float = 900.0
+	var min_y: float = -120.0
+	var max_y: float = 840.0
 
-	func configure(p_w: float, p_h: float, p_is_vgate: bool) -> void:
-		size_wh = Vector2(p_w, p_h)
-		is_vgate = p_is_vgate
+	func configure(corridor: Dictionary) -> void:
+		min_x = float(corridor.get("min_x", -900.0))
+		max_x = float(corridor.get("max_x", 900.0))
+		min_y = float(corridor.get("min_y", -120.0))
+		max_y = float(corridor.get("max_y", 840.0))
 		queue_redraw()
 
 	func _draw() -> void:
+		var top_y: float = -max_y
+		var bot_y: float = maxf(TERRAIN_BASE_GODOT_Y, -min_y)
+		var span_w: float = max_x - min_x
+		var span_h: float = bot_y - top_y
+		if span_w <= 20.0 or span_h <= 20.0:
+			return
+
+		# Subtle stepped danger wash just outside ceiling and left/right containment walls
+		var band_inner: float = 14.0
+		var band_outer: float = 36.0
+		var wash_inner := Color(0.95, 0.22, 0.20, 0.13)
+		var wash_outer := Color(0.95, 0.22, 0.20, 0.055)
+		draw_rect(Rect2(min_x - band_outer, top_y - band_outer, span_w + band_outer * 2.0, band_outer - band_inner), wash_outer, true)
+		draw_rect(Rect2(min_x - band_inner, top_y - band_inner, span_w + band_inner * 2.0, band_inner), wash_inner, true)
+		draw_rect(Rect2(min_x - band_outer, top_y, band_outer - band_inner, span_h), wash_outer, true)
+		draw_rect(Rect2(min_x - band_inner, top_y, band_inner, span_h), wash_inner, true)
+		draw_rect(Rect2(max_x + band_inner, top_y, band_outer - band_inner, span_h), wash_outer, true)
+		draw_rect(Rect2(max_x, top_y, band_inner, span_h), wash_inner, true)
+
+		# Dashed crimson/amber containment rails along ceiling, left wall, and right wall
+		var rail_col := Color(0.98, 0.34, 0.28, 0.72)
+		var trim_col := Color(1.0, 0.62, 0.28, 0.42)
+		_draw_dashed_line(Vector2(min_x, top_y), Vector2(max_x, top_y), rail_col, 2.0, 16.0, 10.0)
+		_draw_dashed_line(Vector2(min_x, top_y), Vector2(min_x, bot_y), rail_col, 2.0, 16.0, 10.0)
+		_draw_dashed_line(Vector2(max_x, top_y), Vector2(max_x, bot_y), rail_col, 2.0, 16.0, 10.0)
+		draw_line(Vector2(min_x, top_y - 3.0), Vector2(max_x, top_y - 3.0), trim_col, 1.0, true)
+
+		# Inward directional chevron & hash marks along ceiling (pointing down) and side walls (pointing inward)
+		var chev_col := Color(1.0, 0.56, 0.30, 0.60)
+		var step_x: float = 96.0
+		var cx: float = min_x + 48.0
+		while cx <= max_x - 48.0:
+			draw_line(Vector2(cx - 5.0, top_y + 3.0), Vector2(cx, top_y + 9.0), chev_col, 1.4, true)
+			draw_line(Vector2(cx + 5.0, top_y + 3.0), Vector2(cx, top_y + 9.0), chev_col, 1.4, true)
+			cx += step_x
+
+		var step_y: float = 96.0
+		var cy: float = top_y + 52.0
+		while cy <= bot_y - 48.0:
+			draw_line(Vector2(min_x + 3.0, cy - 5.0), Vector2(min_x + 9.0, cy), chev_col, 1.4, true)
+			draw_line(Vector2(min_x + 3.0, cy + 5.0), Vector2(min_x + 9.0, cy), chev_col, 1.4, true)
+			draw_line(Vector2(max_x - 3.0, cy - 5.0), Vector2(max_x - 9.0, cy), chev_col, 1.4, true)
+			draw_line(Vector2(max_x - 3.0, cy + 5.0), Vector2(max_x - 9.0, cy), chev_col, 1.4, true)
+			cy += step_y
+
+		# Corner containment brackets at top-left and top-right
+		var brk: float = 22.0
+		var brk_col := Color(1.0, 0.42, 0.30, 0.90)
+		draw_line(Vector2(min_x, top_y + brk), Vector2(min_x, top_y), brk_col, 2.6, true)
+		draw_line(Vector2(min_x, top_y), Vector2(min_x + brk, top_y), brk_col, 2.6, true)
+		draw_line(Vector2(max_x - brk, top_y), Vector2(max_x, top_y), brk_col, 2.6, true)
+		draw_line(Vector2(max_x, top_y), Vector2(max_x, top_y + brk), brk_col, 2.6, true)
+
+	func _draw_dashed_line(a: Vector2, b: Vector2, col: Color, width: float, dash: float, gap: float) -> void:
+		var delta: Vector2 = b - a
+		var total: float = delta.length()
+		if total < 1.0:
+			return
+		var dir: Vector2 = delta / total
+		var d: float = 0.0
+		var step: float = dash + gap
+		while d < total:
+			var d_end: float = minf(total, d + dash)
+			draw_line(a + dir * d, a + dir * d_end, col, width, true)
+			d += step
+
+
+class ObstaclePanelVisual extends Node2D:
+	var size_wh: Vector2 = Vector2(40.0, 120.0)
+	var is_vgate: bool = false
+	var gate_kind: String = "horizontal"
+
+	func configure(p_w: float, p_h: float, p_is_vgate: bool, p_gate_kind: String = "") -> void:
+		size_wh = Vector2(p_w, p_h)
+		is_vgate = p_is_vgate
+		if not p_gate_kind.is_empty():
+			gate_kind = p_gate_kind
+		else:
+			gate_kind = "vertical" if p_is_vgate else "horizontal"
+		queue_redraw()
+
+	func _draw() -> void:
+		if gate_kind == "cave_roof" or gate_kind == "cave_wall":
+			_draw_cave_rock()
+			return
+		if gate_kind == "pad_structure":
+			_draw_pad_structure()
+			return
+		_draw_gate_pillar()
+
+	func _draw_cave_rock() -> void:
+		var hw: float = size_wh.x * 0.5
+		var hh: float = size_wh.y * 0.5
+		var full_rect := Rect2(-hw, -hh, size_wh.x, size_wh.y)
+		var is_roof: bool = gate_kind == "cave_roof"
+
+		# Geological slate/charcoal cavern fill matching terrain palette
+		var outer_rock := Color(0.12, 0.13, 0.17, 1.0)
+		var body_rock := Color(0.17, 0.18, 0.22, 1.0)
+		var deep_recess := Color(0.10, 0.11, 0.15, 0.85)
+		var strata_dark := Color(0.09, 0.10, 0.14, 0.55)
+		var strata_light := Color(0.27, 0.28, 0.34, 0.36)
+		var rim_highlight := Color(0.70, 0.66, 0.62, 0.92)
+		var rim_shadow := Color(0.05, 0.06, 0.09, 0.88)
+
+		draw_rect(full_rect, outer_rock, true)
+		var inset: float = minf(4.0, minf(size_wh.x, size_wh.y) * 0.18)
+		var inner_rect := Rect2(-hw + inset, -hh + inset, maxf(2.0, size_wh.x - inset * 2.0), maxf(2.0, size_wh.y - inset * 2.0))
+		draw_rect(inner_rect, body_rock, true)
+
+		# Recessed core band to give depth away from the navigable face
+		if is_roof:
+			var core_h: float = maxf(4.0, inner_rect.size.y * 0.45)
+			draw_rect(Rect2(inner_rect.position.x, inner_rect.position.y, inner_rect.size.x, core_h), deep_recess, true)
+		else:
+			var core_w: float = maxf(4.0, inner_rect.size.x * 0.44)
+			draw_rect(Rect2(-core_w * 0.5, inner_rect.position.y + 8.0, core_w, maxf(2.0, inner_rect.size.y - 8.0)), deep_recess, true)
+
+		# Layered geological strata lines & faceted rock ribs (purely deterministic)
+		var y_step: float = 22.0
+		var y: float = -hh + 16.0
+		var row_idx: int = 0
+		while y < hh - 10.0:
+			var pts := PackedVector2Array()
+			var segs: int = maxi(2, int(size_wh.x / 68.0))
+			for s in range(segs + 1):
+				var fx: float = float(s) / float(segs)
+				var px: float = lerpf(-hw + inset, hw - inset, fx)
+				var jag: float = 0.0 if (s == 0 or s == segs) else (4.0 if ((s + row_idx) % 2 == 0) else -3.5)
+				pts.append(Vector2(px, clampf(y + jag, -hh + inset, hh - inset)))
+			draw_polyline(pts, strata_dark if (row_idx % 2 == 0) else strata_light, 1.5, true)
+			y += y_step
+			row_idx += 1
+
+		# Vertical structural rib / rock joint seams
+		var x_step: float = 84.0 if is_roof else 20.0
+		if size_wh.x >= 32.0:
+			var x: float = -hw + x_step
+			var col_idx: int = 0
+			while x < hw - 18.0:
+				var rib_top: float = -hh + inset
+				var rib_bot: float = hh - inset
+				draw_line(Vector2(x, rib_top), Vector2(x + (4.0 if col_idx % 2 == 0 else -4.0), rib_bot), Color(0.08, 0.09, 0.13, 0.45), 1.4, true)
+				x += x_step
+				col_idx += 1
+
+		# Subtle outer containment stroke + warm mineral highlight along navigable tunnel faces
+		draw_rect(full_rect, Color(0.32, 0.34, 0.40, 0.72), false, 1.4)
+		if is_roof:
+			# Bottom face (+hh in Godot Y-down) is the navigable cave ceiling surface
+			draw_line(Vector2(-hw, hh - 2.2), Vector2(hw, hh - 2.2), rim_shadow, 2.2, true)
+			draw_line(Vector2(-hw, hh), Vector2(hw, hh), rim_highlight, 2.4, true)
+			draw_line(Vector2(-hw, -hh), Vector2(-hw, hh), Color(0.50, 0.49, 0.50, 0.75), 1.8, true)
+			draw_line(Vector2(hw, -hh), Vector2(hw, hh), Color(0.50, 0.49, 0.50, 0.75), 1.8, true)
+		else:
+			# Top (-hh) and left/right faces are the navigable canyon baffle surfaces
+			draw_line(Vector2(-hw, -hh + 2.2), Vector2(hw, -hh + 2.2), rim_shadow, 2.2, true)
+			draw_line(Vector2(-hw, -hh), Vector2(hw, -hh), rim_highlight, 2.4, true)
+			draw_line(Vector2(-hw, -hh), Vector2(-hw, hh), Color(0.54, 0.52, 0.52, 0.80), 1.8, true)
+			draw_line(Vector2(hw, -hh), Vector2(hw, hh), Color(0.54, 0.52, 0.52, 0.80), 1.8, true)
+
+	func _draw_pad_structure() -> void:
+		var hw: float = size_wh.x * 0.5
+		var hh: float = size_wh.y * 0.5
+		var full_rect := Rect2(-hw, -hh, size_wh.x, size_wh.y)
+
+		# Industrial dark steel bulkhead / truss housing behind directional pads
+		var steel_outer := Color(0.11, 0.15, 0.21, 1.0)
+		var steel_plate := Color(0.18, 0.23, 0.31, 1.0)
+		var steel_recess := Color(0.09, 0.12, 0.18, 0.90)
+		var truss_col := Color(0.32, 0.41, 0.52, 0.72)
+		var trim_col := Color(0.48, 0.62, 0.76, 0.90)
+		var bolt_col := Color(0.68, 0.78, 0.88, 0.80)
+
+		draw_rect(full_rect, steel_outer, true)
+		var inset: float = minf(4.0, minf(size_wh.x, size_wh.y) * 0.16)
+		var inner_rect := Rect2(-hw + inset, -hh + inset, maxf(2.0, size_wh.x - inset * 2.0), maxf(2.0, size_wh.y - inset * 2.0))
+		draw_rect(inner_rect, steel_plate, true)
+
+		var recess_rect := inner_rect.grow(-minf(4.0, minf(inner_rect.size.x, inner_rect.size.y) * 0.22))
+		if recess_rect.size.x > 6.0 and recess_rect.size.y > 6.0:
+			draw_rect(recess_rect, steel_recess, true)
+			# Cross-bracing industrial truss bays
+			var vertical_bay: bool = recess_rect.size.y >= recess_rect.size.x
+			if vertical_bay:
+				var bay_h: float = maxf(24.0, recess_rect.size.x * 0.95)
+				var y0: float = recess_rect.position.y
+				var y_end: float = recess_rect.end.y
+				while y0 < y_end - 4.0:
+					var y1: float = minf(y_end, y0 + bay_h)
+					draw_line(Vector2(recess_rect.position.x, y0), Vector2(recess_rect.end.x, y1), truss_col, 1.4, true)
+					draw_line(Vector2(recess_rect.end.x, y0), Vector2(recess_rect.position.x, y1), truss_col, 1.4, true)
+					draw_line(Vector2(recess_rect.position.x, y1), Vector2(recess_rect.end.x, y1), Color(0.24, 0.31, 0.40, 0.85), 1.4, true)
+					y0 = y1
+			else:
+				var bay_w: float = maxf(24.0, recess_rect.size.y * 0.95)
+				var x0: float = recess_rect.position.x
+				var x_end: float = recess_rect.end.x
+				while x0 < x_end - 4.0:
+					var x1: float = minf(x_end, x0 + bay_w)
+					draw_line(Vector2(x0, recess_rect.position.y), Vector2(x1, recess_rect.end.y), truss_col, 1.4, true)
+					draw_line(Vector2(x0, recess_rect.end.y), Vector2(x1, recess_rect.position.y), truss_col, 1.4, true)
+					draw_line(Vector2(x1, recess_rect.position.y), Vector2(x1, recess_rect.end.y), Color(0.24, 0.31, 0.40, 0.85), 1.4, true)
+					x0 = x1
+			draw_rect(recess_rect, Color(0.30, 0.39, 0.50, 0.72), false, 1.2)
+
+		# Corner mounting bolts and clean metallic perimeter trim
+		var bx: float = maxf(2.0, hw - inset - 2.0)
+		var by: float = maxf(2.0, hh - inset - 2.0)
+		draw_circle(Vector2(-bx, -by), 1.6, bolt_col)
+		draw_circle(Vector2(bx, -by), 1.6, bolt_col)
+		draw_circle(Vector2(-bx, by), 1.6, bolt_col)
+		draw_circle(Vector2(bx, by), 1.6, bolt_col)
+		draw_rect(full_rect, trim_col, false, 1.8)
+
+	func _draw_gate_pillar() -> void:
 		var hw: float = size_wh.x * 0.5
 		var hh: float = size_wh.y * 0.5
 		var full_rect := Rect2(-hw, -hh, size_wh.x, size_wh.y)
@@ -375,16 +595,87 @@ class SwitchBeaconVisual extends Node2D:
 		draw_circle(Vector2.ZERO, 3.0, Color(0.05, 0.08, 0.12, 0.95))
 
 
+class TurretZoneVisual extends Node2D:
+	var mount_kind: String = ""
+	var init_dir_g: Vector2 = Vector2.DOWN
+	var cone_half_deg: float = 48.0
+	var engage_range: float = 460.0
+	var charge_ratio: float = 0.0
+
+	func configure(p_init_dir_g: Vector2, p_mount: String, p_cone_half_deg: float, p_engage_range: float) -> void:
+		init_dir_g = p_init_dir_g.normalized() if p_init_dir_g.length_squared() > 1e-6 else Vector2.DOWN
+		mount_kind = p_mount
+		cone_half_deg = clampf(p_cone_half_deg, 15.0, 85.0)
+		engage_range = maxf(60.0, p_engage_range)
+		queue_redraw()
+
+	func set_charge(p_charge: float) -> void:
+		charge_ratio = clampf(p_charge, 0.0, 1.0)
+		queue_redraw()
+
+	func _draw() -> void:
+		# Godot Y-down: ceiling shoots downward (+PI/2), floor shoots upward (-PI/2)
+		var center_a: float = init_dir_g.angle()
+		if mount_kind == "ceiling":
+			center_a = PI * 0.5
+		elif mount_kind == "floor":
+			center_a = -PI * 0.5
+		var half_rad: float = deg_to_rad(cone_half_deg)
+		var a_start: float = center_a - half_rad
+		var a_end: float = center_a + half_rad
+
+		# Very low-alpha translucent engagement sector fill out to full engage_range
+		var steps: int = 32
+		var poly := PackedVector2Array()
+		poly.append(Vector2.ZERO)
+		for i in range(steps + 1):
+			var a: float = lerpf(a_start, a_end, float(i) / float(steps))
+			poly.append(Vector2(cos(a) * engage_range, sin(a) * engage_range))
+		var fill_col := Color(1.0, 0.28, 0.22, 0.045 + 0.045 * charge_ratio)
+		draw_colored_polygon(poly, fill_col)
+
+		# Subtle mid-range reference arc (0.5 * engage_range)
+		var mid_r: float = engage_range * 0.5
+		var mid_col := Color(1.0, 0.44, 0.30, 0.14 + 0.10 * charge_ratio)
+		_draw_dashed_arc(mid_r, a_start, a_end, mid_col, 1.0, 14.0, 12.0)
+
+		# Crisp dashed outer perimeter arc at engage_range
+		var outer_col := Color(1.0, 0.42, 0.28, 0.30 + 0.24 * charge_ratio)
+		_draw_dashed_arc(engage_range, a_start, a_end, outer_col, 1.4, 16.0, 10.0)
+
+		# Faint radial boundary lines along +/- cone_half_deg
+		var edge_col := Color(1.0, 0.44, 0.30, 0.24 + 0.20 * charge_ratio)
+		var edge_l := Vector2(cos(a_start), sin(a_start))
+		var edge_r := Vector2(cos(a_end), sin(a_end))
+		draw_line(edge_l * 18.0, edge_l * engage_range, edge_col, 1.2, true)
+		draw_line(edge_r * 18.0, edge_r * engage_range, edge_col, 1.2, true)
+
+	func _draw_dashed_arc(radius: float, a_start: float, a_end: float, col: Color, width: float, dash_px: float, gap_px: float) -> void:
+		var arc_len: float = radius * absf(a_end - a_start)
+		if arc_len < 2.0 or radius < 4.0:
+			return
+		var dash_a: float = dash_px / radius
+		var step_a: float = (dash_px + gap_px) / radius
+		var a: float = a_start
+		while a < a_end:
+			var a_seg_end: float = minf(a_end, a + dash_a)
+			var sub_steps: int = maxi(2, int(ceil((a_seg_end - a) * radius / 10.0)))
+			draw_arc(Vector2.ZERO, radius, a, a_seg_end, sub_steps, col, width, true)
+			a += step_a
+
+
 class TurretEmplacementVisual extends Node2D:
 	var aim_dir_g: Vector2 = Vector2.RIGHT
 	var mount_kind: String = ""
 	var cone_half_deg: float = 81.0
+	var engage_range: float = 460.0
 	var charge_ratio: float = 0.0
 
-	func configure(p_init_dir_g: Vector2, p_mount: String, p_cone_half_deg: float) -> void:
+	func configure(p_init_dir_g: Vector2, p_mount: String, p_cone_half_deg: float, p_engage_range: float = 460.0) -> void:
 		aim_dir_g = p_init_dir_g.normalized() if p_init_dir_g.length_squared() > 1e-6 else Vector2.RIGHT
 		mount_kind = p_mount
 		cone_half_deg = clampf(p_cone_half_deg, 15.0, 85.0)
+		engage_range = maxf(60.0, p_engage_range)
 		queue_redraw()
 
 	func update_turret(p_dir_g: Vector2, p_charge: float) -> void:
@@ -395,19 +686,6 @@ class TurretEmplacementVisual extends Node2D:
 	func _draw() -> void:
 		var dir: Vector2 = aim_dir_g
 		var perp := Vector2(-dir.y, dir.x)
-
-		# Subtle firing-sector sweep arc for mounted turrets (ceiling/floor)
-		if mount_kind == "ceiling" or mount_kind == "floor":
-			# Godot Y-down: ceiling shoots downward (+PI/2), floor shoots upward (-PI/2)
-			var center_a: float = (PI * 0.5) if mount_kind == "ceiling" else (-PI * 0.5)
-			var half_rad: float = deg_to_rad(cone_half_deg)
-			var arc_r: float = 46.0
-			var arc_col := Color(1.0, 0.44, 0.30, 0.18 + 0.16 * charge_ratio)
-			draw_arc(Vector2.ZERO, arc_r, center_a - half_rad, center_a + half_rad, 20, arc_col, 1.3, true)
-			var edge_l := Vector2(cos(center_a - half_rad), sin(center_a - half_rad))
-			var edge_r := Vector2(cos(center_a + half_rad), sin(center_a + half_rad))
-			draw_line(edge_l * 16.0, edge_l * arc_r, Color(arc_col.r, arc_col.g, arc_col.b, arc_col.a * 0.75), 1.0, true)
-			draw_line(edge_r * 16.0, edge_r * arc_r, Color(arc_col.r, arc_col.g, arc_col.b, arc_col.a * 0.75), 1.0, true)
 
 		# Laser sightline telegraph (brightens sharply right before firing)
 		var sight_len: float = lerpf(78.0, 118.0, charge_ratio)
@@ -610,9 +888,13 @@ static func compute_framing_bounds(level_config: Dictionary) -> Rect2:
 				max_y_aero = maxf(max_y_aero, pt.y)
 
 	# Convert aerospace (+Y up) bounding box into Godot (+Y down) Rect2 with HUD/edge padding.
+	# Ensure the corridor ceiling containment rail stays visible in pre-launch full-level overview.
+	var corridor: Dictionary = level_config.get("corridor", {})
 	var left_g: float = min_x - 75.0
 	var right_g: float = max_x + 75.0
 	var top_g: float = -(max_y_aero + 115.0)
+	if corridor.has("max_y"):
+		top_g = minf(top_g, -(float(corridor["max_y"]) + 42.0))
 	var bottom_g: float = -(min_y_aero - 60.0)
 	return Rect2(Vector2(left_g, top_g), Vector2(maxf(200.0, right_g - left_g), maxf(160.0, bottom_g - top_g)))
 
@@ -628,6 +910,7 @@ func build_geometry() -> void:
 
 	_build_localized_wind_zone()
 	_build_gravity_zones()
+	_build_corridor_bounds()
 	_build_landing_pad()
 	if bool(_config.get("starts_on_launch_pad", false)):
 		_build_launch_pad()
@@ -703,6 +986,9 @@ func update_hazards(
 		var charge: float = clampf(1.0 - (float(ticks_to_shot) / maxf(1.0, telegraph_window)), 0.0, 1.0) if float(ticks_to_shot) <= telegraph_window else 0.0
 		if turret_vis != null:
 			turret_vis.update_turret(dir_g, charge)
+		var zone_vis: TurretZoneVisual = t_entry.get("zone_vis", null)
+		if zone_vis != null:
+			zone_vis.set_charge(charge)
 
 	if _projectile_drawer != null:
 		_projectile_drawer.set_projectiles(p_projectiles)
@@ -713,11 +999,25 @@ func _build_localized_wind_zone() -> void:
 		return
 	var cx: float = float(_config.get("wind_zone_center_x", 0.0))
 	var radius: float = float(_config.get("wind_zone_radius", 200.0))
+	var corridor: Dictionary = _config.get("corridor", {})
+	var top_y_g: float = -float(corridor.get("max_y", 840.0))
+	var bot_y_g: float = maxf(TERRAIN_BASE_GODOT_Y, -float(corridor.get("min_y", -120.0)))
 	var overlay := WindZoneVisual.new()
 	overlay.name = "WindZoneOverlay"
 	overlay.z_index = -50
-	overlay.configure(cx, radius, -700.0, TERRAIN_BASE_GODOT_Y)
+	overlay.configure(cx, radius, top_y_g, bot_y_g)
 	add_child(overlay)
+
+
+func _build_corridor_bounds() -> void:
+	var corridor: Dictionary = _config.get("corridor", {})
+	if corridor.is_empty():
+		return
+	var bounds_vis := CorridorBoundsVisual.new()
+	bounds_vis.name = "CorridorBoundsOverlay"
+	bounds_vis.z_index = -15
+	bounds_vis.configure(corridor)
+	add_child(bounds_vis)
 
 
 func _build_landing_pad() -> void:
@@ -877,10 +1177,11 @@ func _build_obstacle(obs: Dictionary) -> void:
 	col.shape = rect
 	body.add_child(col)
 
-	var is_vgate: bool = str(obs.get("gate_kind", "horizontal")) == "vertical"
+	var obs_kind: String = str(obs.get("gate_kind", "horizontal"))
+	var is_vgate: bool = obs_kind == "vertical"
 	var panel_vis := ObstaclePanelVisual.new()
 	panel_vis.name = "ObstaclePanelVisual"
-	panel_vis.configure(ow, oh, is_vgate)
+	panel_vis.configure(ow, oh, is_vgate, obs_kind)
 	body.add_child(panel_vis)
 
 	add_child(body)
@@ -973,21 +1274,30 @@ func _build_turrets() -> void:
 		var dir_g := Vector2(dir_x_init, -dir_y_init).normalized()
 		var mount_kind: String = str(turret.get("mount", ""))
 		var cone_half_deg: float = float(turret.get("cone_half_deg", 81.0))
+		var engage_range: float = float(turret.get("engage_range", 460.0))
 
 		var root := Node2D.new()
 		root.name = "Turret_" + str(turret.get("id", "turret"))
 		root.position = pos_g
 		root.z_index = 5
 
+		var zone_vis := TurretZoneVisual.new()
+		zone_vis.name = "TurretZoneVisual"
+		zone_vis.z_as_relative = false
+		zone_vis.z_index = -10
+		zone_vis.configure(dir_g, mount_kind, cone_half_deg, engage_range)
+		root.add_child(zone_vis)
+
 		var turret_vis := TurretEmplacementVisual.new()
 		turret_vis.name = "TurretEmplacementVisual"
-		turret_vis.configure(dir_g, mount_kind, cone_half_deg)
+		turret_vis.configure(dir_g, mount_kind, cone_half_deg, engage_range)
 		root.add_child(turret_vis)
 
 		add_child(root)
 		_turret_visuals.append({
 			"root": root,
 			"turret_vis": turret_vis,
+			"zone_vis": zone_vis,
 			"init_dir_x": dir_x_init,
 			"init_dir_y": dir_y_init,
 			"interval_ticks": int(turret.get("interval_ticks", 90)),

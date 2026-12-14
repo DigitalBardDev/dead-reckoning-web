@@ -159,15 +159,24 @@ func is_capability_equipped(cap_id: String) -> bool:
 	return cap_id in _data.get("equipped_capabilities", [])
 
 
+static func _canonical_level_id(level_id: String) -> String:
+	var cleaned: String = level_id.strip_edges()
+	if cleaned.is_empty():
+		return ""
+	var resolved: String = LevelDefinitions.resolve_level_id(cleaned)
+	return resolved if not resolved.is_empty() else cleaned
+
+
 func get_all_level_progress() -> Dictionary:
 	return Dictionary(_data.get("levels", {})).duplicate(true)
 
 
 func get_highest_medal_for_level(level_id: String) -> String:
+	var lid: String = _canonical_level_id(level_id)
 	var levels: Dictionary = _data.get("levels", {})
-	if not levels.has(level_id):
+	if not levels.has(lid):
 		return MEDAL_NONE
-	var bm: Dictionary = levels[level_id].get("best_medal", {})
+	var bm: Dictionary = levels[lid].get("best_medal", {})
 	var manual_m: String = str(bm.get("manual", MEDAL_NONE))
 	var auto_m: String = str(bm.get("autopilot", MEDAL_NONE))
 	if int(MEDAL_RANK.get(auto_m, 0)) >= int(MEDAL_RANK.get(manual_m, 0)):
@@ -352,6 +361,10 @@ func migrate_from_v1_dict(v1_dict: Dictionary, persist: bool = true) -> Dictiona
 
 		unlock_level(v2_level_id, false)
 		record_level_progress(v2_level_id, mode, migrated_medal, [], replay_summary, "", false)
+		var v2_order: PackedStringArray = LevelDefinitions.get_v2_level_ids()
+		var idx: int = v2_order.find(v2_level_id)
+		if idx >= 0 and idx + 1 < v2_order.size():
+			unlock_level(str(v2_order[idx + 1]), false)
 		legacy_store[str(raw_key)] = replay_summary.duplicate(true)
 
 		var reward_key: String = "v1_migration:%s" % legacy_level_id
@@ -478,7 +491,7 @@ func set_capability_equipped(cap_id: String, equipped_flag: bool, persist: bool 
 
 
 func unlock_level(level_id: String, persist: bool = true) -> Dictionary:
-	var lid: String = level_id.strip_edges()
+	var lid: String = _canonical_level_id(level_id)
 	if lid.is_empty():
 		return {"ok": false, "error": "Level ID cannot be empty."}
 	var levels: Dictionary = _data["levels"]
@@ -492,8 +505,7 @@ func unlock_level(level_id: String, persist: bool = true) -> Dictionary:
 
 
 func is_level_unlocked(level_id: String) -> bool:
-	var canonical: String = LevelDefinitions.resolve_level_id(level_id)
-	var lid: String = canonical if not canonical.is_empty() else level_id.strip_edges()
+	var lid: String = _canonical_level_id(level_id)
 	if lid.is_empty():
 		return false
 	if not LevelDefinitions.is_v2_level(lid):
@@ -507,7 +519,7 @@ func is_level_unlocked(level_id: String) -> bool:
 
 
 func get_saved_script(level_id: String) -> String:
-	var lid: String = level_id.strip_edges()
+	var lid: String = _canonical_level_id(level_id)
 	if lid.is_empty():
 		return ""
 	var levels: Dictionary = _data.get("levels", {})
@@ -517,7 +529,7 @@ func get_saved_script(level_id: String) -> String:
 
 
 func save_script_draft(level_id: String, script_source: String, persist: bool = true) -> Dictionary:
-	var lid: String = level_id.strip_edges()
+	var lid: String = _canonical_level_id(level_id)
 	if lid.is_empty():
 		return {"ok": false, "error": "Level ID cannot be empty."}
 	var levels: Dictionary = _data["levels"]
@@ -564,10 +576,11 @@ func format_best_summary(level_id: String, mode: String, run_seed: int = -1) -> 
 
 
 func get_level_progress(level_id: String) -> Dictionary:
+	var lid: String = _canonical_level_id(level_id)
 	var levels: Dictionary = _data.get("levels", {})
-	if not levels.has(level_id):
-		return _create_default_level_entry(level_id == INITIAL_LEVEL_ID)
-	return Dictionary(levels[level_id]).duplicate(true)
+	if not levels.has(lid):
+		return _create_default_level_entry(lid == INITIAL_LEVEL_ID)
+	return Dictionary(levels[lid]).duplicate(true)
 
 
 func record_level_progress(
@@ -579,7 +592,7 @@ func record_level_progress(
 	script_source: String = "",
 	persist: bool = true
 ) -> Dictionary:
-	var lid: String = level_id.strip_edges()
+	var lid: String = _canonical_level_id(level_id)
 	var clean_mode: String = mode.strip_edges().to_lower()
 	var clean_medal: String = medal.strip_edges().to_lower()
 	if lid.is_empty():
@@ -749,7 +762,7 @@ static func _parse_and_validate_save_json(raw_json: String) -> Dictionary:
 
 	var clean_levels: Dictionary = {}
 	for lid_key in raw_levels.keys():
-		var lid: String = str(lid_key).strip_edges()
+		var lid: String = _canonical_level_id(str(lid_key))
 		var lv_var: Variant = raw_levels[lid_key]
 		if lid.is_empty() or not (lv_var is Dictionary):
 			return {"ok": false, "error": "Malformed level entry '%s'." % lid}

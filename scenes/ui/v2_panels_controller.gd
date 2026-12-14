@@ -7,6 +7,7 @@ const CapabilityCatalog = preload("res://core/progression/capability_catalog.gd"
 const ProgressionEconomy = preload("res://core/progression/progression_economy.gd")
 const Scoring = preload("res://core/sim/scoring.gd")
 const SupabaseLeaderboardClient = preload("res://core/network/supabase_leaderboard_client.gd")
+const UiTheme = preload("res://scenes/ui/ui_theme_helpers.gd")
 
 var _parent: Control
 var _save_v2: RefCounted
@@ -90,12 +91,14 @@ func is_any_panel_open() -> bool:
 
 func open_upgrades() -> void:
 	close_all()
+	update_layout()
 	refresh_upgrades()
 	_upgrades_modal.visible = true
 
 
 func open_save_json() -> void:
 	close_all()
+	update_layout()
 	_save_text.text = _save_v2.export_save_json()
 	_save_feedback.text = "Ready to copy or paste save_v2 JSON."
 	_save_modal.visible = true
@@ -103,21 +106,65 @@ func open_save_json() -> void:
 
 func open_leaderboard() -> void:
 	close_all()
+	update_layout()
 	var ctx: Dictionary = _get_context.call()
 	_lb_header.text = "Leaderboard — %s (%s)" % [str(ctx.get("level_id", "E01")), str(ctx.get("mode", "autopilot")).to_upper()]
 	if _lb_handle_input.text.strip_edges().is_empty():
 		_lb_handle_input.text = _save_v2.get_player_handle()
 	if bool(ctx.get("sandbox_unlock_active", false)):
 		_lb_status_label.text = "Sandbox unlock active: leaderboard submissions are disabled."
+		_lb_status_label.modulate = UiTheme.TEXT_WARN
 	else:
 		_lb_status_label.text = "Click Refresh to fetch verified runs or Submit Last Run."
+		_lb_status_label.modulate = Color(0.76, 0.92, 0.84, 1.0)
 	_lb_modal.visible = true
+
+
+func update_layout() -> void:
+	var parent_w: float = _parent.size.x if (_parent != null and _parent.size.x >= 200.0) else 760.0
+	var half_w: float = clampf(parent_w * 0.46, 200.0, 310.0)
+	for modal in [_upgrades_modal, _save_modal, _lb_modal]:
+		if modal != null:
+			modal.offset_left = -half_w
+			modal.offset_right = half_w
+
+
+func get_panel_layout_state() -> Dictionary:
+	return {
+		"upgrades_visible": _upgrades_modal.visible if _upgrades_modal != null else false,
+		"save_visible": _save_modal.visible if _save_modal != null else false,
+		"leaderboard_visible": _lb_modal.visible if _lb_modal != null else false,
+		"upgrades_width": (_upgrades_modal.offset_right - _upgrades_modal.offset_left) if _upgrades_modal != null else 0.0,
+		"upgrades_card_count": _upgrades_list.get_child_count() if _upgrades_list != null else 0,
+	}
+
+
+static func _format_capability_subtitle(cap_id: String) -> String:
+	var cap: Dictionary = CapabilityCatalog.get_capability(cap_id)
+	if cap.is_empty():
+		return ""
+	if cap_id == CapabilityCatalog.CAP_VM_TIER_2:
+		return "Raises VM cap to %d gas/tick & %d instructions" % [CapabilityCatalog.VM_TIER_2_GAS, CapabilityCatalog.VM_TIER_2_INSTRUCTIONS]
+	if cap_id == CapabilityCatalog.CAP_VM_TIER_3_MATH:
+		var builtins: Array = cap.get("math_builtins", [])
+		return "VM %d gas / %d ops  ·  Math: %s" % [CapabilityCatalog.VM_TIER_3_GAS, CapabilityCatalog.VM_TIER_3_INSTRUCTIONS, ", ".join(builtins)]
+	if cap_id == CapabilityCatalog.CAP_BASE_TELEMETRY:
+		return "Core kinematics, pad target, safe limits, basic math · VM %d gas / %d ops" % [CapabilityCatalog.VM_TIER_1_GAS, CapabilityCatalog.VM_TIER_1_INSTRUCTIONS]
+	var tel_list: Array = cap.get("telemetry", [])
+	if not tel_list.is_empty():
+		var preview: PackedStringArray = PackedStringArray()
+		for i in range(mini(tel_list.size(), 6)):
+			preview.append(str(tel_list[i]))
+		var suffix: String = " (+%d more)" % (tel_list.size() - 6) if tel_list.size() > 6 else ""
+		return "Sensors: %s%s" % [", ".join(preview), suffix]
+	return ""
 
 
 func refresh_upgrades() -> void:
 	if _upgrades_list == null or _save_v2 == null:
 		return
 	for child in _upgrades_list.get_children():
+		_upgrades_list.remove_child(child)
 		child.queue_free()
 
 	var ctx: Dictionary = _get_context.call() if _get_context.is_valid() else {}
@@ -126,7 +173,7 @@ func refresh_upgrades() -> void:
 	var eff_mask: int = int(ctx.get("active_capability_mask", _save_v2.get_capability_mask()))
 	var vm_limits: Dictionary = CapabilityCatalog.get_vm_limits_for_mask(eff_mask)
 	var test_note: String = "  [SANDBOX UNLOCK]" if sandbox_active else ("  [ALL SENSORS UNLOCKED FOR TESTING]" if all_test_unlocked else "")
-	_upgrades_header.text = "Upgrades — Credits: %d  |  VM Tier %d (%d gas / %d ops)  |  Mask: %d%s" % [
+	_upgrades_header.text = "Credits: %d  |  VM Tier %d (%d gas / %d ops)  |  Mask: %d%s" % [
 		_save_v2.get_credits(),
 		int(vm_limits["vm_tier"]),
 		int(vm_limits["gas_limit"]),
@@ -137,38 +184,81 @@ func refresh_upgrades() -> void:
 
 	for cap_id in CapabilityCatalog.CAPABILITY_ORDER:
 		var st: Dictionary = ProgressionEconomy.get_capability_shop_status(_save_v2, cap_id)
+		var is_purchased: bool = bool(st["purchased"])
+		var is_equipped: bool = bool(st["equipped"])
+		var bp_open: bool = bool(st["blueprint_unlocked"])
+
+		var card := PanelContainer.new()
+		var card_border: Color = UiTheme.BORDER_EQUIPPED if (is_equipped or all_test_unlocked) else (UiTheme.BORDER_ACCENT if (is_purchased or bp_open) else UiTheme.BORDER_SUBTLE)
+		var card_bg: Color = Color(0.065, 0.12, 0.115, 0.92) if is_equipped else (UiTheme.BG_CARD if (is_purchased or bp_open) else Color(0.05, 0.07, 0.11, 0.88))
+		card.add_theme_stylebox_override("panel", UiTheme.make_panel_style(card_bg, card_border, 10.0, 7.0, 5))
+
 		var row := HBoxContainer.new()
-		row.add_theme_constant_override("separation", 6)
+		row.add_theme_constant_override("separation", 10)
+		card.add_child(row)
+
+		var info_vbox := VBoxContainer.new()
+		info_vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		info_vbox.add_theme_constant_override("separation", 2)
+		row.add_child(info_vbox)
 
 		var lbl := Label.new()
 		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		lbl.add_theme_font_size_override("font_size", 12)
 		var state_tag: String = "LOCKED"
-		if all_test_unlocked and not bool(st["purchased"]):
+		var state_col: Color = UiTheme.TEXT_MUTED
+		if all_test_unlocked and not is_purchased:
 			state_tag = "ACTIVE [TEST UNLOCKED]"
-		elif bool(st["purchased"]):
-			state_tag = "EQUIPPED" if bool(st["equipped"]) else "OWNED"
-		elif bool(st["blueprint_unlocked"]):
+			state_col = UiTheme.TEXT_WARN
+		elif is_purchased:
+			state_tag = "EQUIPPED" if is_equipped else "OWNED"
+			state_col = UiTheme.TEXT_SAFE if is_equipped else UiTheme.TEXT_CYAN
+		elif bp_open:
 			state_tag = "BP OPEN (%d Cr)" % int(st["cost"])
+			state_col = UiTheme.TEXT_WARN
 		else:
 			state_tag = "BP LOCKED (%s)" % str(st["blueprint_gate"])
+			state_col = UiTheme.TEXT_MUTED
 		lbl.text = "%s — %s" % [str(st["display_name"]), state_tag]
-		row.add_child(lbl)
+		lbl.add_theme_color_override("font_color", state_col)
+		info_vbox.add_child(lbl)
+
+		var sub_lbl := Label.new()
+		sub_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		sub_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		sub_lbl.add_theme_font_size_override("font_size", 11)
+		sub_lbl.add_theme_color_override("font_color", UiTheme.TEXT_MUTED)
+		sub_lbl.text = _format_capability_subtitle(cap_id)
+		info_vbox.add_child(sub_lbl)
 
 		var act_btn := Button.new()
-		if bool(st["purchased"]):
+		act_btn.focus_mode = Control.FOCUS_NONE
+		act_btn.custom_minimum_size = Vector2(96.0, 0.0)
+		act_btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		if is_purchased:
 			if cap_id == CapabilityCatalog.CAP_BASE_TELEMETRY:
 				act_btn.text = "Starter"
 				act_btn.disabled = true
+				UiTheme.style_secondary_button(act_btn, 8.0, 4.0)
 			else:
-				var next_eq: bool = not bool(st["equipped"])
+				var next_eq: bool = not is_equipped
 				act_btn.text = "Equip" if next_eq else "Unequip"
+				if next_eq:
+					UiTheme.style_accent_button(act_btn, 8.0, 4.0)
+				else:
+					UiTheme.style_secondary_button(act_btn, 8.0, 4.0)
 				act_btn.pressed.connect(func(): toggle_equip_capability(cap_id, next_eq))
 		else:
 			act_btn.text = "Buy (%d Cr)" % int(st["cost"])
-			act_btn.disabled = not bool(st["can_purchase"])
+			var can_buy: bool = bool(st["can_purchase"])
+			act_btn.disabled = not can_buy
+			if can_buy:
+				UiTheme.style_primary_button(act_btn, 8.0, 4.0)
+			else:
+				UiTheme.style_secondary_button(act_btn, 8.0, 4.0)
 			act_btn.pressed.connect(func(): buy_capability(cap_id))
 		row.add_child(act_btn)
-		_upgrades_list.add_child(row)
+		_upgrades_list.add_child(card)
 
 
 func buy_capability(cap_id: String) -> Dictionary:
@@ -412,18 +502,19 @@ func submit_last_run_async(raw_handle: String = "") -> Dictionary:
 	return _apply_submit_ui(sub_res, summary)
 
 
-func _make_modal(modal_name: String, half_w: float, half_h: float) -> PanelContainer:
+func _make_modal(modal_name: String, _half_w: float, _half_h: float) -> PanelContainer:
 	var panel := PanelContainer.new()
 	panel.name = modal_name
 	panel.visible = false
 	panel.anchor_left = 0.5
-	panel.anchor_top = 0.5
+	panel.anchor_top = 0.06
 	panel.anchor_right = 0.5
-	panel.anchor_bottom = 0.5
-	panel.offset_left = -half_w
-	panel.offset_top = -half_h
-	panel.offset_right = half_w
-	panel.offset_bottom = half_h
+	panel.anchor_bottom = 0.94
+	panel.offset_left = -300.0
+	panel.offset_top = 0.0
+	panel.offset_right = 300.0
+	panel.offset_bottom = 0.0
+	panel.add_theme_stylebox_override("panel", UiTheme.make_panel_style(UiTheme.BG_PANEL, UiTheme.BORDER_PANEL, 16.0, 12.0, 8))
 	_parent.add_child(panel)
 	return panel
 
@@ -431,56 +522,124 @@ func _make_modal(modal_name: String, half_w: float, half_h: float) -> PanelConta
 func _build_upgrades_modal() -> void:
 	_upgrades_modal = _make_modal("UpgradesModal", 300.0, 220.0)
 	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 6)
+	vbox.add_theme_constant_override("separation", 8)
 	_upgrades_modal.add_child(vbox)
 
+	var title_row := HBoxContainer.new()
+	title_row.add_theme_constant_override("separation", 8)
+	vbox.add_child(title_row)
+
+	var title_lbl := Label.new()
+	title_lbl.text = "SHIP UPGRADES & VM CAPABILITIES"
+	title_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	title_lbl.add_theme_font_size_override("font_size", 14)
+	title_lbl.add_theme_color_override("font_color", UiTheme.TEXT_PRIMARY)
+	title_row.add_child(title_lbl)
+
+	var top_close_btn := Button.new()
+	top_close_btn.text = "✕"
+	top_close_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(top_close_btn, 8.0, 2.0)
+	top_close_btn.pressed.connect(func(): _upgrades_modal.visible = false)
+	title_row.add_child(top_close_btn)
+
+	var stats_bar := PanelContainer.new()
+	stats_bar.add_theme_stylebox_override("panel", UiTheme.make_panel_style(UiTheme.BG_CARD, UiTheme.BORDER_SUBTLE, 10.0, 6.0, 5))
+	vbox.add_child(stats_bar)
+
 	_upgrades_header = Label.new()
+	_upgrades_header.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_upgrades_header.add_theme_font_size_override("font_size", 12)
+	_upgrades_header.add_theme_color_override("font_color", UiTheme.TEXT_CYAN)
 	_upgrades_header.text = "Upgrades"
-	vbox.add_child(_upgrades_header)
+	stats_bar.add_child(_upgrades_header)
 
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	vbox.add_child(scroll)
 
 	_upgrades_list = VBoxContainer.new()
 	_upgrades_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_upgrades_list.add_theme_constant_override("separation", 4)
+	_upgrades_list.add_theme_constant_override("separation", 6)
 	scroll.add_child(_upgrades_list)
 
+	vbox.add_child(UiTheme.make_hdivider())
+
+	var footer_row := HBoxContainer.new()
+	footer_row.add_theme_constant_override("separation", 8)
+	vbox.add_child(footer_row)
+
 	_upgrades_feedback = Label.new()
+	_upgrades_feedback.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_upgrades_feedback.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_upgrades_feedback.add_theme_font_size_override("font_size", 11)
 	_upgrades_feedback.modulate = Color(0.76, 0.92, 0.84, 1.0)
-	vbox.add_child(_upgrades_feedback)
+	footer_row.add_child(_upgrades_feedback)
 
 	var close_btn := Button.new()
 	close_btn.text = "Close"
+	close_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(close_btn, 12.0, 4.0)
 	close_btn.pressed.connect(func(): _upgrades_modal.visible = false)
-	vbox.add_child(close_btn)
+	footer_row.add_child(close_btn)
 
 
 func _build_save_modal() -> void:
 	_save_modal = _make_modal("SaveJsonModal", 290.0, 210.0)
 	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 6)
+	vbox.add_theme_constant_override("separation", 8)
 	_save_modal.add_child(vbox)
 
+	var title_row := HBoxContainer.new()
+	title_row.add_theme_constant_override("separation", 8)
+	vbox.add_child(title_row)
+
 	var hdr := Label.new()
-	hdr.text = "Save v2 JSON Export / Import"
-	vbox.add_child(hdr)
+	hdr.text = "SAVE V2 JSON — EXPORT / IMPORT"
+	hdr.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hdr.add_theme_font_size_override("font_size", 14)
+	hdr.add_theme_color_override("font_color", UiTheme.TEXT_PRIMARY)
+	title_row.add_child(hdr)
+
+	var top_close_btn := Button.new()
+	top_close_btn.text = "✕"
+	top_close_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(top_close_btn, 8.0, 2.0)
+	top_close_btn.pressed.connect(func(): _save_modal.visible = false)
+	title_row.add_child(top_close_btn)
+
+	var helper_lbl := Label.new()
+	helper_lbl.text = "Copy to back up your local campaign progress, medals, credits, and drafts—or paste JSON below to restore."
+	helper_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	helper_lbl.add_theme_font_size_override("font_size", 11)
+	helper_lbl.add_theme_color_override("font_color", UiTheme.TEXT_MUTED)
+	vbox.add_child(helper_lbl)
 
 	_save_text = TextEdit.new()
 	_save_text.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_save_text.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+	_save_text.scroll_smooth = true
+	UiTheme.style_text_box(_save_text, 11, 8.0, 6.0)
 	vbox.add_child(_save_text)
 
+	vbox.add_child(UiTheme.make_hdivider())
+
 	_save_feedback = Label.new()
+	_save_feedback.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_save_feedback.add_theme_font_size_override("font_size", 11)
 	_save_feedback.modulate = Color(0.76, 0.92, 0.84, 1.0)
 	vbox.add_child(_save_feedback)
 
 	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_END
 	row.add_theme_constant_override("separation", 8)
 	vbox.add_child(row)
 
 	var export_btn := Button.new()
 	export_btn.text = "Refresh Export"
+	export_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(export_btn, 10.0, 4.0)
 	export_btn.pressed.connect(func():
 		export_save_json_text()
 		if _web_bridge != null:
@@ -493,11 +652,15 @@ func _build_save_modal() -> void:
 
 	var import_btn := Button.new()
 	import_btn.text = "Import JSON"
+	import_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_accent_button(import_btn, 10.0, 4.0)
 	import_btn.pressed.connect(func(): import_save_json_text(_save_text.text))
 	row.add_child(import_btn)
 
 	var close_btn := Button.new()
 	close_btn.text = "Close"
+	close_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(close_btn, 12.0, 4.0)
 	close_btn.pressed.connect(func(): _save_modal.visible = false)
 	row.add_child(close_btn)
 
@@ -505,40 +668,71 @@ func _build_save_modal() -> void:
 func _build_leaderboard_modal() -> void:
 	_lb_modal = _make_modal("LeaderboardModal", 310.0, 230.0)
 	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 6)
+	vbox.add_theme_constant_override("separation", 8)
 	_lb_modal.add_child(vbox)
+
+	var title_row := HBoxContainer.new()
+	title_row.add_theme_constant_override("separation", 8)
+	vbox.add_child(title_row)
 
 	_lb_header = Label.new()
 	_lb_header.text = "Leaderboard"
-	vbox.add_child(_lb_header)
+	_lb_header.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_lb_header.add_theme_font_size_override("font_size", 14)
+	_lb_header.add_theme_color_override("font_color", UiTheme.TEXT_PRIMARY)
+	title_row.add_child(_lb_header)
+
+	var top_close_btn := Button.new()
+	top_close_btn.text = "✕"
+	top_close_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(top_close_btn, 8.0, 2.0)
+	top_close_btn.pressed.connect(func(): _lb_modal.visible = false)
+	title_row.add_child(top_close_btn)
+
+	var controls_card := PanelContainer.new()
+	controls_card.add_theme_stylebox_override("panel", UiTheme.make_panel_style(UiTheme.BG_CARD, UiTheme.BORDER_SUBTLE, 10.0, 8.0, 5))
+	vbox.add_child(controls_card)
+
+	var controls_vbox := VBoxContainer.new()
+	controls_vbox.add_theme_constant_override("separation", 6)
+	controls_card.add_child(controls_vbox)
 
 	var handle_row := HBoxContainer.new()
 	handle_row.add_theme_constant_override("separation", 6)
-	vbox.add_child(handle_row)
+	controls_vbox.add_child(handle_row)
 
 	var h_lbl := Label.new()
 	h_lbl.text = "Handle:"
+	h_lbl.add_theme_font_size_override("font_size", 12)
+	h_lbl.add_theme_color_override("font_color", UiTheme.TEXT_MUTED)
 	handle_row.add_child(h_lbl)
 
 	_lb_handle_input = LineEdit.new()
 	_lb_handle_input.placeholder_text = "Pilot_Name"
 	_lb_handle_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	UiTheme.style_text_box(_lb_handle_input, 12, 8.0, 3.0)
 	handle_row.add_child(_lb_handle_input)
 
 	var save_h_btn := Button.new()
 	save_h_btn.text = "Save Handle"
+	save_h_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(save_h_btn, 10.0, 4.0)
 	save_h_btn.pressed.connect(_on_save_handle_pressed)
 	handle_row.add_child(save_h_btn)
 
 	var query_row := HBoxContainer.new()
 	query_row.add_theme_constant_override("separation", 6)
-	vbox.add_child(query_row)
+	controls_vbox.add_child(query_row)
 
 	var m_lbl := Label.new()
 	m_lbl.text = "Metric:"
+	m_lbl.add_theme_font_size_override("font_size", 12)
+	m_lbl.add_theme_color_override("font_color", UiTheme.TEXT_MUTED)
 	query_row.add_child(m_lbl)
 
 	_lb_metric_select = OptionButton.new()
+	_lb_metric_select.focus_mode = Control.FOCUS_NONE
+	_lb_metric_select.add_theme_font_size_override("font_size", 12)
 	for m in LB_METRICS:
 		_lb_metric_select.add_item(m)
 	_lb_metric_select.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -546,27 +740,44 @@ func _build_leaderboard_modal() -> void:
 
 	var refresh_btn := Button.new()
 	refresh_btn.text = "Refresh"
+	refresh_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_accent_button(refresh_btn, 10.0, 4.0)
 	refresh_btn.pressed.connect(_on_refresh_pressed)
 	query_row.add_child(refresh_btn)
 
 	var submit_btn := Button.new()
 	submit_btn.text = "Submit Last Run"
+	submit_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_primary_button(submit_btn, 10.0, 4.0)
 	submit_btn.pressed.connect(_on_submit_pressed)
 	query_row.add_child(submit_btn)
 
 	_lb_status_label = Label.new()
+	_lb_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_lb_status_label.add_theme_font_size_override("font_size", 11)
 	_lb_status_label.modulate = Color(0.76, 0.92, 0.84, 1.0)
 	vbox.add_child(_lb_status_label)
 
 	_lb_results_text = TextEdit.new()
 	_lb_results_text.editable = false
 	_lb_results_text.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_lb_results_text.scroll_smooth = true
+	UiTheme.style_text_box(_lb_results_text, 12, 8.0, 6.0)
 	vbox.add_child(_lb_results_text)
+
+	vbox.add_child(UiTheme.make_hdivider())
+
+	var footer_row := HBoxContainer.new()
+	footer_row.alignment = BoxContainer.ALIGNMENT_END
+	vbox.add_child(footer_row)
 
 	var close_btn := Button.new()
 	close_btn.text = "Close"
+	close_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(close_btn, 12.0, 4.0)
 	close_btn.pressed.connect(func(): _lb_modal.visible = false)
-	vbox.add_child(close_btn)
+	footer_row.add_child(close_btn)
+	update_layout()
 
 
 func _on_save_handle_pressed() -> void:

@@ -13,10 +13,13 @@ const SaveManagerV2 = preload("res://core/progression/save_manager_v2.gd")
 const SupabaseLeaderboardClient = preload("res://core/network/supabase_leaderboard_client.gd")
 const SupabaseTransport = preload("res://core/network/supabase_transport.gd")
 const DslHighlighterScript = preload("res://scenes/ui/dsl_syntax_highlighter.gd")
+const FlightHudScript = preload("res://scenes/ui/flight_hud.gd")
 const GameCameraScript = preload("res://scenes/ui/game_camera.gd")
 const WindFieldOverlayScript = preload("res://scenes/ui/wind_field_overlay.gd")
 const GravityFieldOverlayScript = preload("res://scenes/ui/gravity_field_overlay.gd")
+const StarfieldBackdropScript = preload("res://scenes/ui/starfield_backdrop.gd")
 const LevelBaseScript = preload("res://scenes/levels/level_base.gd")
+const UiTheme = preload("res://scenes/ui/ui_theme_helpers.gd")
 const V2PanelsScript = preload("res://scenes/ui/v2_panels_controller.gd")
 
 const TIER_KEYS: PackedStringArray = ["easy", "medium", "hard", "extra_hard", "extreme"]
@@ -26,6 +29,9 @@ const UNLOCK_ALL_LEVELS_FOR_TESTING: bool = false
 const UNLOCK_ALL_SENSORS_FOR_TESTING: bool = false
 
 const CONSOLE_RING_CAPACITY: int = 1024
+const DEFAULT_EDITOR_WIDTH: int = 380
+const MIN_EDITOR_WIDTH: float = 300.0
+const TOP_AND_BOTTOM_CHROME_HEIGHT: float = 98.0
 const ERROR_LINE_BG := Color(0.55, 0.14, 0.16, 0.55)
 const CLEAR_LINE_BG := Color(0.0, 0.0, 0.0, 0.0)
 
@@ -33,6 +39,7 @@ var _sim_controller: Node2D = null
 var _camera: Camera2D = null
 var _wind_field_overlay: Node2D = null
 var _gravity_field_overlay: Node2D = null
+var _starfield_backdrop: Node2D = null
 var _web_bridge = WebBridgeScript.new()
 var _save_v2: RefCounted = null
 var _leaderboard_client: RefCounted = null
@@ -53,6 +60,8 @@ var _is_paused: bool = false
 
 var _console_lines: Array[String] = []
 var _highlighted_error_lines: Array[int] = []
+var _last_error_line: int = -1
+var _console_unread_errors: int = 0
 var _last_seen_debug_seq: int = 0
 var _last_summary: Dictionary = {}
 var _last_verification: Dictionary = {}
@@ -63,6 +72,7 @@ var _last_copied_receipt: String = ""
 
 # UI node references
 var _toggle_pane_btn: Button
+var _sandbox_badge: Label
 var _launch_btn: Button
 var _pause_btn: Button
 var _speed_1x_btn: Button
@@ -73,6 +83,14 @@ var _reset_btn: Button
 
 var _split: HSplitContainer
 var _left_pane: PanelContainer
+var _editor_mode_label: Label
+var _wrap_toggle_btn: Button
+var _editor_console_split: VSplitContainer
+var _editor_diag_btn: Button
+var _editor_cursor_label: Label
+var _console_panel: VBoxContainer
+var _console_toggle_btn: Button
+var _console_clear_btn: Button
 var _right_pane: Control
 var _sub_vp: SubViewport
 var _tier_select: OptionButton
@@ -92,7 +110,7 @@ var _save_json_btn: Button
 var _code_edit: CodeEdit
 var _console_output: TextEdit
 
-var _hud_label: Label
+var _flight_hud: Control
 var _hud_grav_badge: Label
 var _hud_fault_badge: Label
 var _manual_hint_label: Label
@@ -220,8 +238,16 @@ func get_gravity_field_overlay() -> Node2D:
 	return _gravity_field_overlay
 
 
+func get_starfield_backdrop() -> Node2D:
+	return _starfield_backdrop
+
+
 func get_hud_text() -> String:
-	return _hud_label.text if _hud_label != null else ""
+	return _flight_hud.get_hud_text() if _flight_hud != null else ""
+
+
+func get_flight_hud() -> Control:
+	return _flight_hud
 
 
 func get_hud_gravity_badge_state() -> Dictionary:
@@ -290,8 +316,56 @@ func set_editor_open(open: bool) -> void:
 		return
 	_left_pane.visible = open
 	if _toggle_pane_btn != null:
+		_toggle_pane_btn.set_pressed_no_signal(open)
 		_toggle_pane_btn.text = "◀ Editor" if open else "▶ Editor"
 	_on_playfield_layout_changed()
+
+
+func is_console_open() -> bool:
+	return _console_panel != null and _console_panel.visible
+
+
+func set_console_open(open: bool) -> void:
+	if _console_panel == null:
+		return
+	_console_panel.visible = open
+	if open:
+		_console_unread_errors = 0
+	_refresh_console_toggle_label()
+
+
+func _refresh_console_toggle_label() -> void:
+	if _console_toggle_btn == null:
+		return
+	var open: bool = is_console_open()
+	_console_toggle_btn.set_pressed_no_signal(open)
+	if open:
+		_console_toggle_btn.text = "Console ▼"
+	elif _console_unread_errors > 0:
+		_console_toggle_btn.text = "Console ▲ (%d!)" % _console_unread_errors
+	else:
+		_console_toggle_btn.text = "Console ▲"
+
+
+func is_code_wrap_enabled() -> bool:
+	return _code_edit != null and _code_edit.wrap_mode != TextEdit.LINE_WRAPPING_NONE
+
+
+func set_code_wrap_enabled(enabled: bool) -> void:
+	if _code_edit == null:
+		return
+	_code_edit.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY if enabled else TextEdit.LINE_WRAPPING_NONE
+	if _wrap_toggle_btn != null:
+		_wrap_toggle_btn.set_pressed_no_signal(enabled)
+		_wrap_toggle_btn.text = "Wrap: ON" if enabled else "Wrap"
+
+
+func get_editor_diagnostic_text() -> String:
+	return _editor_diag_btn.text if _editor_diag_btn != null else ""
+
+
+func get_editor_cursor_text() -> String:
+	return _editor_cursor_label.text if _editor_cursor_label != null else ""
 
 
 func get_unobstructed_viewport_size() -> Vector2:
@@ -301,10 +375,9 @@ func get_unobstructed_viewport_size() -> Vector2:
 	var total_h: float = size.y if size.y >= 200.0 else float(ProjectSettings.get_setting("display/window/size/viewport_height", 648))
 	var editor_w: float = 0.0
 	if _left_pane != null and _left_pane.visible:
-		var split_w: float = float(_split.split_offset) if (_split != null and _split.split_offset > 0) else 440.0
+		var split_w: float = float(_split.split_offset) if (_split != null and _split.split_offset > 0) else float(DEFAULT_EDITOR_WIDTH)
 		editor_w = maxf(_left_pane.custom_minimum_size.x, split_w)
-	var top_h: float = 40.0
-	return Vector2(maxf(200.0, total_w - editor_w), maxf(200.0, total_h - top_h))
+	return Vector2(maxf(200.0, total_w - editor_w), maxf(200.0, total_h - TOP_AND_BOTTOM_CHROME_HEIGHT))
 
 
 func get_pad_indicator_state() -> Dictionary:
@@ -346,6 +419,8 @@ func set_sandbox_unlock_active(enabled: bool) -> void:
 		_load_script_for_current_level()
 	_sync_tier_and_level_dropdowns(_current_level_id)
 	_refresh_v2_status_ui()
+	if _sandbox_badge != null:
+		_sandbox_badge.visible = _sandbox_unlock_active
 	if _sandbox_unlock_active:
 		_push_console("[SANDBOX] Sandbox unlock ENABLED (in-memory only): all levels & sensors unlocked; leaderboard submissions and verified receipt exports are blocked.")
 	else:
@@ -466,12 +541,23 @@ func reframe_level_for_viewport(viewport_size: Vector2 = Vector2.ZERO) -> Dictio
 	var vp: Vector2 = viewport_size if (viewport_size.x >= 64.0 and viewport_size.y >= 64.0) else get_unobstructed_viewport_size()
 	var bounds: Rect2 = LevelBaseScript.compute_framing_bounds(_sim_controller.get_level_config())
 	var fit: Dictionary = _camera.frame_level_bounds(bounds, vp, true)
+	if _starfield_backdrop != null:
+		_starfield_backdrop.set_level_bounds(bounds)
+	_sync_starfield_camera(vp)
 	_update_pad_arrow(vp)
 	return fit
 
 
 func _process(_delta: float) -> void:
+	_sync_starfield_camera()
 	_update_pad_arrow()
+
+
+func _sync_starfield_camera(viewport_size: Vector2 = Vector2.ZERO) -> void:
+	if _starfield_backdrop == null or _camera == null:
+		return
+	var vp: Vector2 = viewport_size if (viewport_size.x >= 64.0 and viewport_size.y >= 64.0) else get_unobstructed_viewport_size()
+	_starfield_backdrop.set_camera_state(_camera.global_position, _camera.zoom.x, vp)
 
 
 func get_code_text() -> String:
@@ -481,254 +567,435 @@ func get_code_text() -> String:
 func set_code_text(src: String) -> void:
 	if _code_edit != null:
 		_code_edit.text = src
+		_update_editor_cursor_label()
+
+
+func _make_chrome_style(bg: Color, border_bottom: Color, pad_x: float = 8.0, pad_y: float = 4.0) -> StyleBoxFlat:
+	return UiTheme.make_chrome_style(bg, border_bottom, pad_x, pad_y, false, true)
+
+
+func _make_btn_style(bg: Color, border: Color, pad_x: float = 8.0, pad_y: float = 3.0) -> StyleBoxFlat:
+	return UiTheme.make_btn_style(bg, border, pad_x, pad_y)
+
+
+func _style_button(btn: Button, normal_bg: Color, hover_bg: Color, pressed_bg: Color, border: Color, pad_x: float = 8.0) -> void:
+	UiTheme.style_button(btn, normal_bg, hover_bg, pressed_bg, border, pad_x, 3.0, 12)
+
+
+func _make_vdivider() -> ColorRect:
+	return UiTheme.make_vdivider(18.0)
 
 
 func _build_ui() -> void:
 	var root_bg := ColorRect.new()
-	root_bg.color = Color(0.06, 0.08, 0.12, 1.0)
+	root_bg.color = Color(0.05, 0.07, 0.11, 1.0)
 	root_bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(root_bg)
 
 	var outer_vbox := VBoxContainer.new()
 	outer_vbox.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	outer_vbox.add_theme_constant_override("separation", 4)
+	outer_vbox.add_theme_constant_override("separation", 0)
 	add_child(outer_vbox)
 
-	# Top Run Controls Bar
+	# Row 1: Primary Command & Flight Simulation Bar (always accessible)
 	var top_bar_panel := PanelContainer.new()
+	top_bar_panel.name = "TopCommandBar"
+	top_bar_panel.add_theme_stylebox_override("panel", _make_chrome_style(Color(0.07, 0.10, 0.15, 1.0), Color(0.18, 0.25, 0.35, 1.0), 8.0, 4.0))
 	outer_vbox.add_child(top_bar_panel)
 
 	var top_bar := HBoxContainer.new()
-	top_bar.add_theme_constant_override("separation", 8)
+	top_bar.add_theme_constant_override("separation", 6)
 	top_bar_panel.add_child(top_bar)
 
 	_toggle_pane_btn = Button.new()
+	_toggle_pane_btn.name = "ToggleEditorBtn"
 	_toggle_pane_btn.text = "◀ Editor"
+	_toggle_pane_btn.toggle_mode = true
+	_toggle_pane_btn.button_pressed = true
+	_toggle_pane_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_toggle_pane_btn, Color(0.11, 0.16, 0.23, 1.0), Color(0.16, 0.22, 0.31, 1.0), Color(0.14, 0.26, 0.36, 1.0), Color(0.28, 0.40, 0.54, 0.90), 8.0)
 	top_bar.add_child(_toggle_pane_btn)
 
 	var title_lbl := Label.new()
 	title_lbl.text = "DEAD RECKONING"
+	title_lbl.add_theme_font_size_override("font_size", 13)
+	title_lbl.add_theme_color_override("font_color", Color(0.84, 0.92, 1.0, 1.0))
 	top_bar.add_child(title_lbl)
+
+	_sandbox_badge = Label.new()
+	_sandbox_badge.name = "SandboxBadge"
+	_sandbox_badge.text = "SANDBOX"
+	_sandbox_badge.visible = false
+	_sandbox_badge.add_theme_font_size_override("font_size", 11)
+	_sandbox_badge.add_theme_color_override("font_color", Color(1.0, 0.84, 0.34, 1.0))
+	_sandbox_badge.add_theme_stylebox_override("normal", _make_btn_style(Color(0.26, 0.18, 0.04, 0.95), Color(0.95, 0.72, 0.22, 0.90), 6.0, 2.0))
+	top_bar.add_child(_sandbox_badge)
+
+	top_bar.add_child(_make_vdivider())
+
+	_tier_select = OptionButton.new()
+	_tier_select.name = "TierSelect"
+	_tier_select.focus_mode = Control.FOCUS_NONE
+	_tier_select.add_theme_font_size_override("font_size", 12)
+	for t_lbl in TIER_LABELS:
+		_tier_select.add_item(t_lbl)
+	_tier_select.select(0)
+	top_bar.add_child(_tier_select)
+
+	_level_select = OptionButton.new()
+	_level_select.name = "LevelSelect"
+	_level_select.focus_mode = Control.FOCUS_NONE
+	_level_select.custom_minimum_size = Vector2(184.0, 0.0)
+	_level_select.add_theme_font_size_override("font_size", 12)
+	top_bar.add_child(_level_select)
+	_populate_levels_for_tier(0)
+
+	_mode_select = OptionButton.new()
+	_mode_select.name = "ModeSelect"
+	_mode_select.focus_mode = Control.FOCUS_NONE
+	_mode_select.custom_minimum_size = Vector2(92.0, 0.0)
+	_mode_select.add_theme_font_size_override("font_size", 12)
+	_mode_select.add_item("Manual")
+	_mode_select.add_item("Autopilot")
+	_mode_select.select(1)
+	top_bar.add_child(_mode_select)
 
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	top_bar.add_child(spacer)
 
 	_launch_btn = Button.new()
+	_launch_btn.name = "LaunchBtn"
 	_launch_btn.text = "Launch / Run"
+	_launch_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_launch_btn, Color(0.10, 0.42, 0.28, 1.0), Color(0.14, 0.52, 0.35, 1.0), Color(0.08, 0.34, 0.22, 1.0), Color(0.32, 0.86, 0.56, 0.95), 10.0)
 	top_bar.add_child(_launch_btn)
 
 	_pause_btn = Button.new()
+	_pause_btn.name = "PauseBtn"
 	_pause_btn.text = "Pause"
 	_pause_btn.toggle_mode = true
+	_pause_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_pause_btn, Color(0.12, 0.16, 0.23, 1.0), Color(0.17, 0.22, 0.30, 1.0), Color(0.42, 0.30, 0.08, 1.0), Color(0.30, 0.40, 0.54, 0.85), 8.0)
 	top_bar.add_child(_pause_btn)
+
+	var speed_group := HBoxContainer.new()
+	speed_group.name = "SpeedControlsGroup"
+	speed_group.add_theme_constant_override("separation", 2)
+	top_bar.add_child(speed_group)
 
 	_speed_1x_btn = Button.new()
 	_speed_1x_btn.text = "1x"
 	_speed_1x_btn.toggle_mode = true
 	_speed_1x_btn.button_pressed = true
-	top_bar.add_child(_speed_1x_btn)
+	_speed_1x_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_speed_1x_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.15, 0.34, 0.48, 1.0), Color(0.28, 0.44, 0.60, 0.85), 7.0)
+	speed_group.add_child(_speed_1x_btn)
 
 	_speed_2x_btn = Button.new()
 	_speed_2x_btn.text = "2x"
 	_speed_2x_btn.toggle_mode = true
-	top_bar.add_child(_speed_2x_btn)
+	_speed_2x_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_speed_2x_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.15, 0.34, 0.48, 1.0), Color(0.28, 0.44, 0.60, 0.85), 7.0)
+	speed_group.add_child(_speed_2x_btn)
 
 	_speed_4x_btn = Button.new()
 	_speed_4x_btn.text = "4x"
 	_speed_4x_btn.toggle_mode = true
-	top_bar.add_child(_speed_4x_btn)
+	_speed_4x_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_speed_4x_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.15, 0.34, 0.48, 1.0), Color(0.28, 0.44, 0.60, 0.85), 7.0)
+	speed_group.add_child(_speed_4x_btn)
 
 	_ghost_toggle_btn = Button.new()
 	_ghost_toggle_btn.name = "GhostToggleBtn"
 	_ghost_toggle_btn.text = "Ghost: ON"
 	_ghost_toggle_btn.toggle_mode = true
 	_ghost_toggle_btn.button_pressed = true
+	_ghost_toggle_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_ghost_toggle_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.10, 0.28, 0.38, 1.0), Color(0.28, 0.54, 0.68, 0.85), 8.0)
 	top_bar.add_child(_ghost_toggle_btn)
 
 	_reset_btn = Button.new()
+	_reset_btn.name = "ResetBtn"
 	_reset_btn.text = "Reset"
+	_reset_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_reset_btn, Color(0.13, 0.16, 0.22, 1.0), Color(0.20, 0.24, 0.32, 1.0), Color(0.10, 0.12, 0.18, 1.0), Color(0.30, 0.38, 0.50, 0.85), 8.0)
 	top_bar.add_child(_reset_btn)
 
-	# Main Split-Pane Layout
-	_split = HSplitContainer.new()
-	_split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_split.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_split.split_offset = 440
-	outer_vbox.add_child(_split)
+	# Row 2: Mission Utility Bar (Seed, Challenge/Receipt, Upgrades/Leaderboard/Save JSON — always accessible)
+	var util_bar_panel := PanelContainer.new()
+	util_bar_panel.name = "MissionUtilityBar"
+	util_bar_panel.add_theme_stylebox_override("panel", _make_chrome_style(Color(0.055, 0.08, 0.125, 1.0), Color(0.15, 0.22, 0.31, 1.0), 8.0, 3.0))
+	outer_vbox.add_child(util_bar_panel)
 
-	# Left Pane (Collapsible Code & Controls)
-	_left_pane = PanelContainer.new()
-	_left_pane.custom_minimum_size = Vector2(360.0, 0.0)
-	_left_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_split.add_child(_left_pane)
-
-	var left_vbox := VBoxContainer.new()
-	left_vbox.add_theme_constant_override("separation", 6)
-	_left_pane.add_child(left_vbox)
-
-	# Tier + Level Selector Row (25-level v2 campaign E01-EX05)
-	var level_row := HBoxContainer.new()
-	level_row.add_theme_constant_override("separation", 6)
-	left_vbox.add_child(level_row)
-
-	var tier_lbl := Label.new()
-	tier_lbl.text = "Tier:"
-	level_row.add_child(tier_lbl)
-
-	_tier_select = OptionButton.new()
-	_tier_select.name = "TierSelect"
-	for t_lbl in TIER_LABELS:
-		_tier_select.add_item(t_lbl)
-	_tier_select.select(0)
-	level_row.add_child(_tier_select)
-
-	_level_select = OptionButton.new()
-	_level_select.name = "LevelSelect"
-	_level_select.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	level_row.add_child(_level_select)
-	_populate_levels_for_tier(0)
-
-	# Seed + Mode Row
-	var seed_mode_row := HBoxContainer.new()
-	seed_mode_row.add_theme_constant_override("separation", 6)
-	left_vbox.add_child(seed_mode_row)
+	var util_bar := HBoxContainer.new()
+	util_bar.add_theme_constant_override("separation", 6)
+	util_bar_panel.add_child(util_bar)
 
 	var seed_lbl := Label.new()
 	seed_lbl.text = "Seed:"
-	seed_mode_row.add_child(seed_lbl)
+	seed_lbl.add_theme_font_size_override("font_size", 12)
+	seed_lbl.add_theme_color_override("font_color", Color(0.66, 0.76, 0.88, 1.0))
+	util_bar.add_child(seed_lbl)
 
 	_seed_spin = SpinBox.new()
 	_seed_spin.min_value = 0
 	_seed_spin.max_value = 999999
 	_seed_spin.step = 1
 	_seed_spin.value = _current_seed
-	_seed_spin.custom_minimum_size = Vector2(88.0, 0.0)
-	seed_mode_row.add_child(_seed_spin)
+	_seed_spin.custom_minimum_size = Vector2(82.0, 0.0)
+	util_bar.add_child(_seed_spin)
 
 	_default_seed_btn = Button.new()
 	_default_seed_btn.text = "Default"
-	seed_mode_row.add_child(_default_seed_btn)
+	_default_seed_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_default_seed_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 7.0)
+	util_bar.add_child(_default_seed_btn)
 
 	_randomize_seed_btn = Button.new()
 	_randomize_seed_btn.text = "Random"
-	seed_mode_row.add_child(_randomize_seed_btn)
+	_randomize_seed_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_randomize_seed_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 7.0)
+	util_bar.add_child(_randomize_seed_btn)
 
-	var mode_lbl := Label.new()
-	mode_lbl.text = "Mode:"
-	seed_mode_row.add_child(mode_lbl)
-
-	_mode_select = OptionButton.new()
-	_mode_select.add_item("Manual")
-	_mode_select.add_item("Autopilot")
-	_mode_select.select(1)
-	_mode_select.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	seed_mode_row.add_child(_mode_select)
-
-	# Paste / Load Shared Receipt or Seed Row
-	var receipt_row := HBoxContainer.new()
-	receipt_row.add_theme_constant_override("separation", 6)
-	left_vbox.add_child(receipt_row)
+	util_bar.add_child(_make_vdivider())
 
 	_receipt_input = LineEdit.new()
 	_receipt_input.name = "ReceiptSeedInput"
 	_receipt_input.placeholder_text = "Paste receipt or level:seed (e.g. triple_gate:4049)"
 	_receipt_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	receipt_row.add_child(_receipt_input)
+	UiTheme.style_text_box(_receipt_input, 12, 8.0, 2.0)
+	util_bar.add_child(_receipt_input)
 
 	_load_receipt_btn = Button.new()
 	_load_receipt_btn.name = "LoadReceiptBtn"
 	_load_receipt_btn.text = "Load"
-	receipt_row.add_child(_load_receipt_btn)
+	_load_receipt_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_load_receipt_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 7.0)
+	util_bar.add_child(_load_receipt_btn)
 
 	_paste_receipt_btn = Button.new()
 	_paste_receipt_btn.name = "PasteReceiptBtn"
 	_paste_receipt_btn.text = "Paste Receipt"
-	receipt_row.add_child(_paste_receipt_btn)
+	_paste_receipt_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_paste_receipt_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 7.0)
+	util_bar.add_child(_paste_receipt_btn)
 
-	# Compact Local Personal Best Indicator
-	_pb_label = Label.new()
-	_pb_label.name = "PersonalBestLabel"
-	_pb_label.clip_text = true
-	_pb_label.modulate = Color(0.76, 0.90, 0.82, 1.0)
-	_pb_label.text = _save_v2.format_best_summary(_current_level_id, _current_mode, _current_seed)
-	left_vbox.add_child(_pb_label)
-
-	# Compact v2 Progression Status & Modal Buttons (Credits, Medals, Upgrades, Leaderboard, Save JSON)
-	_v2_status_label = Label.new()
-	_v2_status_label.name = "V2StatusLabel"
-	_v2_status_label.clip_text = true
-	_v2_status_label.modulate = Color(0.84, 0.88, 0.98, 1.0)
-	left_vbox.add_child(_v2_status_label)
-
-	var v2_bar := HBoxContainer.new()
-	v2_bar.add_theme_constant_override("separation", 6)
-	left_vbox.add_child(v2_bar)
+	util_bar.add_child(_make_vdivider())
 
 	_upgrades_btn = Button.new()
 	_upgrades_btn.name = "UpgradesBtn"
 	_upgrades_btn.text = "Upgrades"
-	_upgrades_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	v2_bar.add_child(_upgrades_btn)
+	_upgrades_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_upgrades_btn, Color(0.11, 0.16, 0.24, 1.0), Color(0.16, 0.24, 0.36, 1.0), Color(0.09, 0.13, 0.20, 1.0), Color(0.30, 0.46, 0.64, 0.90), 8.0)
+	util_bar.add_child(_upgrades_btn)
 
 	_leaderboard_btn = Button.new()
 	_leaderboard_btn.name = "LeaderboardBtn"
 	_leaderboard_btn.text = "Leaderboard"
-	_leaderboard_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	v2_bar.add_child(_leaderboard_btn)
+	_leaderboard_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_leaderboard_btn, Color(0.11, 0.16, 0.24, 1.0), Color(0.16, 0.24, 0.36, 1.0), Color(0.09, 0.13, 0.20, 1.0), Color(0.30, 0.46, 0.64, 0.90), 8.0)
+	util_bar.add_child(_leaderboard_btn)
 
 	_save_json_btn = Button.new()
 	_save_json_btn.name = "SaveJsonBtn"
 	_save_json_btn.text = "Save JSON"
-	_save_json_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	v2_bar.add_child(_save_json_btn)
+	_save_json_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_save_json_btn, Color(0.11, 0.16, 0.24, 1.0), Color(0.16, 0.24, 0.36, 1.0), Color(0.09, 0.13, 0.20, 1.0), Color(0.30, 0.46, 0.64, 0.90), 8.0)
+	util_bar.add_child(_save_json_btn)
 
-	# Editor Utility Buttons
+	# Main Split-Pane Layout (Collapsible Code/Console Drawer + Generous Flight Viewport)
+	_split = HSplitContainer.new()
+	_split.name = "MainWorkspaceSplit"
+	_split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_split.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_split.split_offset = DEFAULT_EDITOR_WIDTH
+	outer_vbox.add_child(_split)
+
+	# Left Pane (Dedicated Collapsible Script Editor & Console Drawer)
+	_left_pane = PanelContainer.new()
+	_left_pane.name = "EditorDrawer"
+	_left_pane.custom_minimum_size = Vector2(MIN_EDITOR_WIDTH, 0.0)
+	_left_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	var drawer_style := StyleBoxFlat.new()
+	drawer_style.bg_color = Color(0.06, 0.085, 0.13, 1.0)
+	drawer_style.border_color = Color(0.17, 0.24, 0.34, 1.0)
+	drawer_style.border_width_right = 1
+	drawer_style.content_margin_left = 8.0
+	drawer_style.content_margin_right = 8.0
+	drawer_style.content_margin_top = 6.0
+	drawer_style.content_margin_bottom = 6.0
+	_left_pane.add_theme_stylebox_override("panel", drawer_style)
+	_split.add_child(_left_pane)
+
+	var left_vbox := VBoxContainer.new()
+	left_vbox.add_theme_constant_override("separation", 6)
+	_left_pane.add_child(left_vbox)
+
+	# Single-Row Editor Toolbar
 	var editor_tools := HBoxContainer.new()
-	editor_tools.add_theme_constant_override("separation", 6)
+	editor_tools.name = "EditorToolbar"
+	editor_tools.add_theme_constant_override("separation", 5)
 	left_vbox.add_child(editor_tools)
+
+	_editor_mode_label = Label.new()
+	_editor_mode_label.text = "SCRIPT"
+	_editor_mode_label.add_theme_font_size_override("font_size", 11)
+	_editor_mode_label.add_theme_color_override("font_color", Color(0.68, 0.80, 0.94, 1.0))
+	editor_tools.add_child(_editor_mode_label)
+
+	var editor_spacer := Control.new()
+	editor_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	editor_tools.add_child(editor_spacer)
 
 	var template_btn := Button.new()
 	template_btn.name = "LoadTemplateBtn"
-	template_btn.text = "Reset to Starter Template"
+	template_btn.text = "Starter"
+	template_btn.tooltip_text = "Reset to Starter Template"
+	template_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(template_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 6.0)
 	template_btn.pressed.connect(_on_load_template_pressed)
 	editor_tools.add_child(template_btn)
 
 	var copy_btn := Button.new()
 	copy_btn.name = "CopyBtn"
 	copy_btn.text = "Copy"
+	copy_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(copy_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 6.0)
 	copy_btn.pressed.connect(_on_copy_pressed)
 	editor_tools.add_child(copy_btn)
 
 	var paste_btn := Button.new()
 	paste_btn.name = "PasteBtn"
 	paste_btn.text = "Paste"
+	paste_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(paste_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.08, 0.11, 0.16, 1.0), Color(0.24, 0.33, 0.45, 0.85), 6.0)
 	paste_btn.pressed.connect(_on_paste_pressed)
 	editor_tools.add_child(paste_btn)
 
-	# CodeEdit with Syntax Highlighting & Line Numbers
+	_wrap_toggle_btn = Button.new()
+	_wrap_toggle_btn.name = "CodeWrapBtn"
+	_wrap_toggle_btn.text = "Wrap"
+	_wrap_toggle_btn.tooltip_text = "Toggle soft line wrapping vs horizontal scrolling"
+	_wrap_toggle_btn.toggle_mode = true
+	_wrap_toggle_btn.button_pressed = false
+	_wrap_toggle_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_wrap_toggle_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.13, 0.24, 0.34, 1.0), Color(0.26, 0.38, 0.52, 0.85), 6.0)
+	editor_tools.add_child(_wrap_toggle_btn)
+
+	_console_toggle_btn = Button.new()
+	_console_toggle_btn.name = "ConsoleToggleBtn"
+	_console_toggle_btn.text = "Console ▼"
+	_console_toggle_btn.toggle_mode = true
+	_console_toggle_btn.button_pressed = true
+	_console_toggle_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_console_toggle_btn, Color(0.10, 0.14, 0.20, 1.0), Color(0.16, 0.22, 0.30, 1.0), Color(0.13, 0.24, 0.34, 1.0), Color(0.26, 0.38, 0.52, 0.85), 6.0)
+	editor_tools.add_child(_console_toggle_btn)
+
+	# Vertical split between CodeEdit+StatusStrip and collapsible Console drawer
+	_editor_console_split = VSplitContainer.new()
+	_editor_console_split.name = "EditorConsoleSplit"
+	_editor_console_split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_editor_console_split.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	left_vbox.add_child(_editor_console_split)
+
+	var editor_top_box := VBoxContainer.new()
+	editor_top_box.name = "EditorPaneTop"
+	editor_top_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	editor_top_box.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	editor_top_box.add_theme_constant_override("separation", 3)
+	_editor_console_split.add_child(editor_top_box)
+
+	# CodeEdit with Syntax Highlighting, Line Numbers, and Clean Horizontal Scroll / Optional Wrap
 	_code_edit = CodeEdit.new()
 	_code_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_code_edit.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_code_edit.custom_minimum_size = Vector2(0.0, 160.0)
 	_code_edit.gutters_draw_line_numbers = true
 	_code_edit.highlight_current_line = true
+	_code_edit.highlight_all_occurrences = true
 	_code_edit.indent_automatic = true
+	_code_edit.indent_size = 4
+	_code_edit.auto_brace_completion_enabled = true
+	_code_edit.caret_blink = true
+	_code_edit.draw_tabs = true
+	_code_edit.scroll_smooth = true
+	_code_edit.scroll_past_end_of_file = true
+	_code_edit.wrap_mode = TextEdit.LINE_WRAPPING_NONE
 	_code_edit.syntax_highlighter = DslHighlighterScript.new()
-	left_vbox.add_child(_code_edit)
+	UiTheme.style_text_box(_code_edit, 13, 6.0, 6.0)
+	editor_top_box.add_child(_code_edit)
 
-	# Ring-Buffered Error / Debug Console
+	# Non-overlapping Editor Status & Diagnostic Strip (clicks jump to error line)
+	var editor_status_panel := PanelContainer.new()
+	editor_status_panel.name = "EditorStatusStrip"
+	editor_status_panel.add_theme_stylebox_override("panel", UiTheme.make_panel_style(Color(0.045, 0.068, 0.105, 1.0), UiTheme.BORDER_SUBTLE, 6.0, 2.0, 4))
+	editor_top_box.add_child(editor_status_panel)
+
+	var editor_status_row := HBoxContainer.new()
+	editor_status_row.add_theme_constant_override("separation", 8)
+	editor_status_panel.add_child(editor_status_row)
+
+	_editor_diag_btn = Button.new()
+	_editor_diag_btn.name = "EditorDiagnosticBtn"
+	_editor_diag_btn.flat = true
+	_editor_diag_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	_editor_diag_btn.clip_text = true
+	_editor_diag_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_editor_diag_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_editor_diag_btn.focus_mode = Control.FOCUS_NONE
+	_editor_diag_btn.text = "Ready"
+	_editor_diag_btn.add_theme_font_size_override("font_size", 11)
+	_editor_diag_btn.add_theme_color_override("font_color", UiTheme.TEXT_MUTED)
+	editor_status_row.add_child(_editor_diag_btn)
+
+	_editor_cursor_label = Label.new()
+	_editor_cursor_label.name = "EditorCursorLabel"
+	_editor_cursor_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_editor_cursor_label.text = "Ln 1, Col 1"
+	_editor_cursor_label.add_theme_font_size_override("font_size", 11)
+	_editor_cursor_label.add_theme_color_override("font_color", UiTheme.TEXT_MUTED)
+	editor_status_row.add_child(_editor_cursor_label)
+
+	# Collapsible Ring-Buffered Error / Debug Console
+	_console_panel = VBoxContainer.new()
+	_console_panel.name = "ConsoleDrawer"
+	_console_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_console_panel.add_theme_constant_override("separation", 3)
+	_editor_console_split.add_child(_console_panel)
+
+	var console_header_row := HBoxContainer.new()
+	console_header_row.add_theme_constant_override("separation", 6)
+	_console_panel.add_child(console_header_row)
+
 	var console_header := Label.new()
-	console_header.text = "Console (Errors & Debug — 1024-line log buffer)"
-	left_vbox.add_child(console_header)
+	console_header.text = "Console (Errors & Debug — 1024-line buffer)"
+	console_header.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	console_header.clip_text = true
+	console_header.add_theme_font_size_override("font_size", 11)
+	console_header.add_theme_color_override("font_color", Color(0.64, 0.74, 0.86, 1.0))
+	console_header_row.add_child(console_header)
+
+	_console_clear_btn = Button.new()
+	_console_clear_btn.name = "ClearConsoleBtn"
+	_console_clear_btn.text = "Clear"
+	_console_clear_btn.focus_mode = Control.FOCUS_NONE
+	_style_button(_console_clear_btn, Color(0.09, 0.13, 0.19, 1.0), Color(0.15, 0.20, 0.28, 1.0), Color(0.07, 0.10, 0.15, 1.0), Color(0.22, 0.30, 0.42, 0.80), 6.0)
+	console_header_row.add_child(_console_clear_btn)
 
 	_console_output = TextEdit.new()
 	_console_output.editable = false
-	_console_output.custom_minimum_size = Vector2(0.0, 140.0)
+	_console_output.custom_minimum_size = Vector2(0.0, 108.0)
+	_console_output.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_console_output.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_console_output.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
-	left_vbox.add_child(_console_output)
+	_console_output.scroll_smooth = true
+	UiTheme.style_text_box(_console_output, 11, 6.0, 5.0)
+	_console_panel.add_child(_console_output)
 
-	# Right Pane (Viewport + HUD + Off-Screen Pad Arrow + Summary Modal)
+	# Right Pane (Generous Flight Viewport + Non-Blocking FlightHud + Pad Arrow + Modals)
 	_right_pane = Control.new()
+	_right_pane.name = "FlightViewportPane"
 	_right_pane.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_right_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_right_pane.clip_contents = true
@@ -747,7 +1014,7 @@ func _build_ui() -> void:
 	# Sky backdrop inside viewport world
 	var world_bg := Polygon2D.new()
 	world_bg.z_index = -100
-	world_bg.color = Color(0.04, 0.06, 0.10, 1.0)
+	world_bg.color = Color(0.035, 0.055, 0.095, 1.0)
 	world_bg.polygon = PackedVector2Array([
 		Vector2(-3000.0, -3000.0),
 		Vector2(3000.0, -3000.0),
@@ -755,6 +1022,10 @@ func _build_ui() -> void:
 		Vector2(-3000.0, 3000.0),
 	])
 	_sub_vp.add_child(world_bg)
+
+	_starfield_backdrop = StarfieldBackdropScript.new()
+	_starfield_backdrop.name = "StarfieldBackdrop"
+	_sub_vp.add_child(_starfield_backdrop)
 
 	_wind_field_overlay = WindFieldOverlayScript.new()
 	_wind_field_overlay.name = "WindFieldOverlay"
@@ -801,50 +1072,14 @@ func _build_ui() -> void:
 	_pad_arrow_label.visible = false
 	arrow_layer.add_child(_pad_arrow_label)
 
-	# Compact HUD Overlay (top-left)
-	var hud_panel := PanelContainer.new()
-	hud_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	hud_panel.position = Vector2(12.0, 12.0)
-	_right_pane.add_child(hud_panel)
+	# Structured Split-Corner Flight HUD (strictly mouse-transparent)
+	_flight_hud = FlightHudScript.new()
+	_right_pane.add_child(_flight_hud)
+	_hud_grav_badge = _flight_hud.get_gravity_badge()
+	_hud_fault_badge = _flight_hud.get_fault_badge()
+	_manual_hint_label = _flight_hud.get_manual_hint_label()
 
-	var hud_vbox := VBoxContainer.new()
-	hud_vbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	hud_vbox.add_theme_constant_override("separation", 2)
-	hud_panel.add_child(hud_vbox)
-
-	_hud_label = Label.new()
-	_hud_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_hud_label.text = "ALT: -- | VX: -- | VY: -- | ANG: -- | GRAV: ↓ 1.0g (3.72)\nFUEL: -- | HULL: -- | WIND: CALM | TICK: 0 | AUTOPILOT"
-	hud_vbox.add_child(_hud_label)
-
-	_hud_grav_badge = Label.new()
-	_hud_grav_badge.name = "HudGravityZoneBadge"
-	_hud_grav_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_hud_grav_badge.visible = false
-	_hud_grav_badge.text = ""
-	hud_vbox.add_child(_hud_grav_badge)
-
-	_hud_fault_badge = Label.new()
-	_hud_fault_badge.name = "HudFaultBadge"
-	_hud_fault_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_hud_fault_badge.visible = false
-	_hud_fault_badge.modulate = Color(1.0, 0.42, 0.36, 1.0)
-	_hud_fault_badge.text = ""
-	hud_vbox.add_child(_hud_fault_badge)
-
-	# Manual Controls Hint (bottom-left)
-	_manual_hint_label = Label.new()
-	_manual_hint_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_manual_hint_label.anchor_left = 0.0
-	_manual_hint_label.anchor_top = 1.0
-	_manual_hint_label.anchor_bottom = 1.0
-	_manual_hint_label.offset_left = 12.0
-	_manual_hint_label.offset_top = -30.0
-	_manual_hint_label.text = "Manual: W/S/↑/↓ Vert | A/D Lat | Q/E Rot | Shift: Launch / Hold 25% | R Reset"
-	_manual_hint_label.visible = false
-	_right_pane.add_child(_manual_hint_label)
-
-	# End-of-Run Summary Modal (centered)
+	# End-of-Run Summary Modal & v2 Overlays
 	_build_summary_modal(_right_pane)
 	_v2_panels.setup(
 		_right_pane,
@@ -856,32 +1091,69 @@ func _build_ui() -> void:
 		_web_bridge
 	)
 
+	# Bottom Full-Width Mission Status Strip (balanced spacing & ellipsis overrun at 1152x648)
+	var bottom_bar_panel := PanelContainer.new()
+	bottom_bar_panel.name = "MissionStatusBar"
+	bottom_bar_panel.add_theme_stylebox_override("panel", UiTheme.make_chrome_style(UiTheme.BG_SUBCHROME, UiTheme.BORDER_SUBTLE, 10.0, 5.0, true, false))
+	outer_vbox.add_child(bottom_bar_panel)
+
+	var bottom_bar := HBoxContainer.new()
+	bottom_bar.add_theme_constant_override("separation", 12)
+	bottom_bar_panel.add_child(bottom_bar)
+
+	_pb_label = Label.new()
+	_pb_label.name = "PersonalBestLabel"
+	_pb_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_pb_label.size_flags_stretch_ratio = 1.25
+	_pb_label.custom_minimum_size = Vector2(180.0, 0.0)
+	_pb_label.clip_text = true
+	_pb_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_pb_label.mouse_filter = Control.MOUSE_FILTER_PASS
+	_pb_label.add_theme_font_size_override("font_size", 11)
+	_pb_label.modulate = Color(0.76, 0.90, 0.82, 1.0)
+	_pb_label.text = _save_v2.format_best_summary(_current_level_id, _current_mode, _current_seed)
+	_pb_label.tooltip_text = _pb_label.text
+	bottom_bar.add_child(_pb_label)
+
+	bottom_bar.add_child(UiTheme.make_vdivider(14.0))
+
+	_v2_status_label = Label.new()
+	_v2_status_label.name = "V2StatusLabel"
+	_v2_status_label.size_flags_horizontal = Control.SIZE_SHRINK_END
+	_v2_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_v2_status_label.mouse_filter = Control.MOUSE_FILTER_PASS
+	_v2_status_label.add_theme_font_size_override("font_size", 11)
+	_v2_status_label.modulate = Color(0.84, 0.90, 0.98, 1.0)
+	bottom_bar.add_child(_v2_status_label)
+
+
+func _update_summary_modal_bounds() -> void:
+	if _summary_modal == null:
+		return
+	var vp_w: float = get_unobstructed_viewport_size().x
+	var half_w: float = clampf(vp_w * 0.46, 180.0, 280.0)
+	_summary_modal.offset_left = -half_w
+	_summary_modal.offset_right = half_w
+
 
 func _build_summary_modal(parent_node: Control) -> void:
 	_summary_modal = PanelContainer.new()
+	_summary_modal.name = "RunSummaryModal"
 	_summary_modal.visible = false
 	_summary_modal.anchor_left = 0.5
-	_summary_modal.anchor_top = 0.04
+	_summary_modal.anchor_top = 0.05
 	_summary_modal.anchor_right = 0.5
-	_summary_modal.anchor_bottom = 0.96
+	_summary_modal.anchor_bottom = 0.95
 	_summary_modal.offset_left = -280.0
 	_summary_modal.offset_top = 0.0
 	_summary_modal.offset_right = 280.0
 	_summary_modal.offset_bottom = 0.0
-	var modal_style := StyleBoxFlat.new()
-	modal_style.bg_color = Color(0.06, 0.09, 0.13, 0.96)
-	modal_style.border_color = Color(0.28, 0.42, 0.56, 0.9)
-	modal_style.set_border_width_all(1)
-	modal_style.set_corner_radius_all(6)
-	modal_style.content_margin_left = 14.0
-	modal_style.content_margin_right = 14.0
-	modal_style.content_margin_top = 10.0
-	modal_style.content_margin_bottom = 10.0
-	_summary_modal.add_theme_stylebox_override("panel", modal_style)
+	_summary_modal.add_theme_stylebox_override("panel", UiTheme.make_panel_style(UiTheme.BG_PANEL, UiTheme.BORDER_PANEL, 16.0, 12.0, 8))
 	parent_node.add_child(_summary_modal)
+	_update_summary_modal_bounds()
 
 	var outer_vbox := VBoxContainer.new()
-	outer_vbox.add_theme_constant_override("separation", 6)
+	outer_vbox.add_theme_constant_override("separation", 8)
 	_summary_modal.add_child(outer_vbox)
 
 	var scroll := ScrollContainer.new()
@@ -892,52 +1164,99 @@ func _build_summary_modal(parent_node: Control) -> void:
 
 	var vbox := VBoxContainer.new()
 	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	vbox.add_theme_constant_override("separation", 5)
+	vbox.add_theme_constant_override("separation", 8)
 	scroll.add_child(vbox)
+
+	# Hero Outcome & Verification Card
+	var hero_card := PanelContainer.new()
+	hero_card.name = "SummaryHeroCard"
+	hero_card.add_theme_stylebox_override("panel", UiTheme.make_panel_style(UiTheme.BG_CARD, UiTheme.BORDER_CARD, 12.0, 9.0, 6))
+	vbox.add_child(hero_card)
+
+	var hero_vbox := VBoxContainer.new()
+	hero_vbox.add_theme_constant_override("separation", 4)
+	hero_card.add_child(hero_vbox)
 
 	_summary_status_label = Label.new()
 	_summary_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_summary_status_label.add_theme_font_size_override("font_size", 20)
 	_summary_status_label.text = "LANDED"
-	vbox.add_child(_summary_status_label)
+	hero_vbox.add_child(_summary_status_label)
 
 	_summary_score_label = Label.new()
 	_summary_score_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_summary_score_label.add_theme_font_size_override("font_size", 15)
+	_summary_score_label.add_theme_color_override("font_color", UiTheme.TEXT_PRIMARY)
 	_summary_score_label.text = "Score: 0 / 1000"
-	vbox.add_child(_summary_score_label)
+	hero_vbox.add_child(_summary_score_label)
 
 	_summary_verify_label = Label.new()
 	_summary_verify_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_summary_verify_label.add_theme_font_size_override("font_size", 12)
 	_summary_verify_label.text = "Score Verification: PENDING"
-	vbox.add_child(_summary_verify_label)
+	hero_vbox.add_child(_summary_verify_label)
 
 	_summary_verify_details_label = Label.new()
 	_summary_verify_details_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_summary_verify_details_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_summary_verify_details_label.add_theme_font_size_override("font_size", 11)
 	_summary_verify_details_label.modulate = Color(0.84, 0.90, 0.96, 1.0)
 	_summary_verify_details_label.text = ""
-	vbox.add_child(_summary_verify_details_label)
+	hero_vbox.add_child(_summary_verify_details_label)
+
+	# Personal Best & v2 Campaign Settlement Card
+	var prog_card := PanelContainer.new()
+	prog_card.name = "SummaryProgressionCard"
+	prog_card.add_theme_stylebox_override("panel", UiTheme.make_panel_style(Color(0.065, 0.10, 0.155, 0.95), UiTheme.BORDER_SUBTLE, 10.0, 7.0, 6))
+	vbox.add_child(prog_card)
+
+	var prog_vbox := VBoxContainer.new()
+	prog_vbox.add_theme_constant_override("separation", 4)
+	prog_card.add_child(prog_vbox)
 
 	_summary_pb_label = Label.new()
 	_summary_pb_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_summary_pb_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_summary_pb_label.add_theme_font_size_override("font_size", 12)
 	_summary_pb_label.modulate = Color(0.95, 0.86, 0.45, 1.0)
 	_summary_pb_label.text = ""
-	vbox.add_child(_summary_pb_label)
+	prog_vbox.add_child(_summary_pb_label)
 
 	_summary_v2_label = Label.new()
 	_summary_v2_label.name = "SummaryV2Label"
 	_summary_v2_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_summary_v2_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_summary_v2_label.add_theme_font_size_override("font_size", 12)
 	_summary_v2_label.modulate = Color(0.70, 0.92, 0.98, 1.0)
 	_summary_v2_label.text = ""
-	vbox.add_child(_summary_v2_label)
+	prog_vbox.add_child(_summary_v2_label)
+
+	# Score Breakdown & Full Verification Hash Card
+	var detail_card := PanelContainer.new()
+	detail_card.name = "SummaryDetailsCard"
+	detail_card.add_theme_stylebox_override("panel", UiTheme.make_panel_style(UiTheme.BG_RECESSED, UiTheme.BORDER_SUBTLE, 10.0, 8.0, 6))
+	vbox.add_child(detail_card)
+
+	var detail_vbox := VBoxContainer.new()
+	detail_vbox.add_theme_constant_override("separation", 6)
+	detail_card.add_child(detail_vbox)
+
+	_summary_breakdown_label = Label.new()
+	_summary_breakdown_label.add_theme_font_size_override("font_size", 12)
+	_summary_breakdown_label.add_theme_color_override("font_color", UiTheme.TEXT_SECONDARY)
+	_summary_breakdown_label.text = ""
+	detail_vbox.add_child(_summary_breakdown_label)
+
+	detail_vbox.add_child(UiTheme.make_hdivider())
 
 	var hash_row := HBoxContainer.new()
 	hash_row.add_theme_constant_override("separation", 6)
-	vbox.add_child(hash_row)
+	detail_vbox.add_child(hash_row)
 
 	var hash_lbl := Label.new()
 	hash_lbl.text = "Run Hash:"
+	hash_lbl.add_theme_font_size_override("font_size", 11)
+	hash_lbl.add_theme_color_override("font_color", UiTheme.TEXT_MUTED)
 	hash_row.add_child(hash_lbl)
 
 	_summary_hash_field = LineEdit.new()
@@ -945,14 +1264,15 @@ func _build_summary_modal(parent_node: Control) -> void:
 	_summary_hash_field.editable = false
 	_summary_hash_field.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_summary_hash_field.text = ""
+	UiTheme.style_text_box(_summary_hash_field, 11, 6.0, 3.0)
 	hash_row.add_child(_summary_hash_field)
 
-	_summary_breakdown_label = Label.new()
-	_summary_breakdown_label.text = ""
-	vbox.add_child(_summary_breakdown_label)
+	# Pinned Action Footer
+	outer_vbox.add_child(UiTheme.make_hdivider())
 
 	_summary_feedback_label = Label.new()
 	_summary_feedback_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_summary_feedback_label.add_theme_font_size_override("font_size", 11)
 	_summary_feedback_label.modulate = Color(0.42, 0.95, 0.65, 1.0)
 	_summary_feedback_label.text = ""
 	outer_vbox.add_child(_summary_feedback_label)
@@ -965,18 +1285,24 @@ func _build_summary_modal(parent_node: Control) -> void:
 	var verify_btn := Button.new()
 	verify_btn.name = "VerifyScoreBtn"
 	verify_btn.text = "Verify Score"
+	verify_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(verify_btn, 10.0, 4.0)
 	verify_btn.pressed.connect(_on_verify_score_pressed)
 	btn_row_top.add_child(verify_btn)
 
 	_summary_copy_receipt_btn = Button.new()
 	_summary_copy_receipt_btn.name = "CopyReceiptBtn"
 	_summary_copy_receipt_btn.text = "Copy Receipt"
+	_summary_copy_receipt_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(_summary_copy_receipt_btn, 10.0, 4.0)
 	_summary_copy_receipt_btn.pressed.connect(_on_copy_receipt_pressed)
 	btn_row_top.add_child(_summary_copy_receipt_btn)
 
 	var submit_lb_btn := Button.new()
 	submit_lb_btn.name = "SubmitLeaderboardBtn"
 	submit_lb_btn.text = "Submit LB"
+	submit_lb_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_accent_button(submit_lb_btn, 10.0, 4.0)
 	submit_lb_btn.pressed.connect(_on_summary_submit_lb_pressed)
 	btn_row_top.add_child(submit_lb_btn)
 
@@ -987,16 +1313,22 @@ func _build_summary_modal(parent_node: Control) -> void:
 
 	var retry_btn := Button.new()
 	retry_btn.text = "Retry Seed"
+	retry_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_primary_button(retry_btn, 12.0, 4.0)
 	retry_btn.pressed.connect(_on_launch_pressed)
 	btn_row_bottom.add_child(retry_btn)
 
 	_summary_next_btn = Button.new()
 	_summary_next_btn.text = "Next Level"
+	_summary_next_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_accent_button(_summary_next_btn, 12.0, 4.0)
 	_summary_next_btn.pressed.connect(_on_next_level_pressed)
 	btn_row_bottom.add_child(_summary_next_btn)
 
 	var close_btn := Button.new()
 	close_btn.text = "Dismiss"
+	close_btn.focus_mode = Control.FOCUS_NONE
+	UiTheme.style_secondary_button(close_btn, 10.0, 4.0)
 	close_btn.pressed.connect(func(): _summary_modal.visible = false)
 	btn_row_bottom.add_child(close_btn)
 
@@ -1023,7 +1355,12 @@ func _wire_signals() -> void:
 	_upgrades_btn.pressed.connect(func(): _v2_panels.open_upgrades())
 	_leaderboard_btn.pressed.connect(func(): _v2_panels.open_leaderboard())
 	_save_json_btn.pressed.connect(func(): _v2_panels.open_save_json())
+	_wrap_toggle_btn.toggled.connect(set_code_wrap_enabled)
+	_editor_diag_btn.pressed.connect(_on_editor_diag_pressed)
+	_console_toggle_btn.pressed.connect(_on_toggle_console_pressed)
+	_console_clear_btn.pressed.connect(_on_clear_console_pressed)
 	_code_edit.text_changed.connect(_on_code_edit_text_changed)
+	_code_edit.caret_changed.connect(_update_editor_cursor_label)
 
 	_sim_controller.telemetry_updated.connect(_on_telemetry_updated)
 	_sim_controller.run_finished.connect(_on_run_finished)
@@ -1050,9 +1387,14 @@ func _qa_load_script(src: String) -> Dictionary:
 	_clear_error_highlights()
 	var res: Dictionary = _sim_controller.compile_script_preview(src, get_active_capability_mask(_current_level_id))
 	if not res["ok"]:
+		var first_err: Dictionary = res["errors"][0] if not res["errors"].is_empty() else {}
+		if not first_err.is_empty():
+			_set_editor_diagnostic("L%d: %s" % [int(first_err["line"]), str(first_err["message"])], true, int(first_err["line"]))
 		for err in res["errors"]:
 			_highlight_error_line(int(err["line"]))
 			_push_console("[COMPILE L%d] %s" % [int(err["line"]), str(err["message"])])
+	else:
+		_set_editor_diagnostic("Compiled OK")
 	return {
 		"ok": res["ok"],
 		"errors": res["errors"],
@@ -1071,7 +1413,7 @@ func _qa_start_run(level_id: String, seed_val: int, mode: String) -> Dictionary:
 	_seed_spin.set_value_no_signal(_current_seed)
 	_current_mode = mode if (mode == SimControllerScript.MODE_MANUAL or mode == SimControllerScript.MODE_AUTOPILOT) else SimControllerScript.MODE_AUTOPILOT
 	_mode_select.select(0 if _current_mode == SimControllerScript.MODE_MANUAL else 1)
-	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
+	_sync_mode_ui()
 	_refresh_personal_best_label()
 	var qa_mask: int = get_active_capability_mask(canonical)
 	return _start_active_run(qa_mask)
@@ -1088,7 +1430,60 @@ func _on_toggle_pane_pressed() -> void:
 	set_editor_open(not _left_pane.visible)
 
 
+func _on_toggle_console_pressed() -> void:
+	set_console_open(not is_console_open())
+
+
+func _on_clear_console_pressed() -> void:
+	_console_lines.clear()
+	_console_unread_errors = 0
+	if _console_output != null:
+		_console_output.text = ""
+	_refresh_console_toggle_label()
+
+
+func _on_editor_diag_pressed() -> void:
+	if _code_edit == null or _last_error_line <= 0:
+		return
+	var line_idx: int = clampi(_last_error_line - 1, 0, max(0, _code_edit.get_line_count() - 1))
+	_code_edit.set_caret_line(line_idx)
+	_code_edit.set_caret_column(0)
+	_code_edit.center_viewport_to_caret()
+	_code_edit.grab_focus()
+
+
+func _set_editor_diagnostic(msg: String, is_error: bool = false, error_line: int = -1) -> void:
+	_last_error_line = error_line if is_error else -1
+	if _editor_diag_btn == null:
+		return
+	_editor_diag_btn.text = msg
+	_editor_diag_btn.tooltip_text = msg
+	_editor_diag_btn.add_theme_color_override("font_color", UiTheme.TEXT_DANGER if is_error else UiTheme.TEXT_MUTED)
+
+
+func _update_editor_cursor_label() -> void:
+	if _editor_cursor_label == null or _code_edit == null:
+		return
+	var ln: int = _code_edit.get_caret_line() + 1
+	var col: int = _code_edit.get_caret_column() + 1
+	var total_lines: int = _code_edit.get_line_count()
+	_editor_cursor_label.text = "Ln %d, Col %d  ·  %dL" % [ln, col, total_lines]
+
+
+func _sync_mode_ui() -> void:
+	var is_manual: bool = (_current_mode == SimControllerScript.MODE_MANUAL)
+	if _flight_hud != null:
+		_flight_hud.set_manual_hint_visible(is_manual)
+	elif _manual_hint_label != null:
+		_manual_hint_label.visible = is_manual
+	if _editor_mode_label != null:
+		_editor_mode_label.text = "SCRIPT (Manual active)" if is_manual else "AUTOPILOT SCRIPT"
+
+
 func _on_playfield_layout_changed() -> void:
+	_update_summary_modal_bounds()
+	if _v2_panels != null and _v2_panels.has_method("update_layout"):
+		_v2_panels.update_layout()
 	if _camera == null or _sim_controller == null:
 		return
 	if not _sim_controller.is_running() or _camera.is_in_overview_mode():
@@ -1250,6 +1645,7 @@ func load_receipt_or_seed_text(raw_text: String) -> Dictionary:
 
 
 func _on_code_edit_text_changed() -> void:
+	_update_editor_cursor_label()
 	if _suppress_script_autosave or _save_v2 == null or _code_edit == null:
 		return
 	_save_v2.save_script_draft(_current_level_id, _code_edit.text, true)
@@ -1263,6 +1659,8 @@ func _load_script_for_current_level() -> void:
 	_code_edit.text = saved_draft if not saved_draft.is_empty() else StarterTemplate.get_template_for_level(_current_level_id)
 	_suppress_script_autosave = false
 	_clear_error_highlights()
+	_set_editor_diagnostic("Ready")
+	_update_editor_cursor_label()
 
 
 func reset_script_to_starter_template() -> String:
@@ -1274,6 +1672,8 @@ func reset_script_to_starter_template() -> String:
 		_code_edit.text = tmpl
 		_suppress_script_autosave = false
 	_clear_error_highlights()
+	_set_editor_diagnostic("Starter template loaded")
+	_update_editor_cursor_label()
 	_push_console("[INFO] Reset script to starter template for '%s'." % _current_level_id)
 	return tmpl
 
@@ -1330,6 +1730,7 @@ func _start_active_run(cap_mask_override: int = -1) -> Dictionary:
 	_last_pb_replay.clear()
 	_clear_error_highlights()
 	_last_seen_debug_seq = 0
+	_set_editor_diagnostic("Running...")
 	if _hud_fault_badge != null:
 		_hud_fault_badge.visible = false
 		_hud_fault_badge.text = ""
@@ -1355,19 +1756,27 @@ func _start_active_run(cap_mask_override: int = -1) -> Dictionary:
 	if not res["ok"]:
 		if res.has("errors"):
 			var first_err: Dictionary = res["errors"][0] if not res["errors"].is_empty() else {}
-			if _hud_fault_badge != null and not first_err.is_empty():
-				_hud_fault_badge.visible = true
-				_hud_fault_badge.text = "COMPILE ERROR L%d: %s" % [int(first_err.get("line", 1)), str(first_err.get("message", ""))]
+			if not first_err.is_empty():
+				var first_line: int = int(first_err.get("line", 1))
+				var first_msg: String = str(first_err.get("message", ""))
+				_set_editor_diagnostic("L%d: %s" % [first_line, first_msg], true, first_line)
+				if _hud_fault_badge != null:
+					_hud_fault_badge.visible = true
+					_hud_fault_badge.text = "COMPILE ERROR L%d: %s" % [first_line, first_msg]
 			for err in res["errors"]:
 				_highlight_error_line(int(err["line"]))
 				_push_console("[COMPILE L%d] %s" % [int(err["line"]), str(err["message"])])
 		elif res.has("error"):
+			_set_editor_diagnostic("ERROR: %s" % str(res["error"]), true, -1)
 			if _hud_fault_badge != null:
 				_hud_fault_badge.visible = true
 				_hud_fault_badge.text = "ERROR: %s" % str(res["error"])
 			_push_console("[ERROR] %s" % str(res["error"]))
 		return res
 
+	if _starfield_backdrop != null:
+		_starfield_backdrop.configure_seed(_current_level_id, _current_seed)
+		_starfield_backdrop.set_level_bounds(LevelBaseScript.compute_framing_bounds(_sim_controller.get_level_config()))
 	if _wind_field_overlay != null:
 		_wind_field_overlay.configure_level(_sim_controller.get_level_config())
 	if _gravity_field_overlay != null:
@@ -1436,13 +1845,17 @@ func _preview_current_selection() -> void:
 	if _hud_fault_badge != null:
 		_hud_fault_badge.visible = false
 		_hud_fault_badge.text = ""
+	_set_editor_diagnostic("Ready")
 	_load_matching_pb_ghost(false)
 	_sim_controller.preview_level(_current_level_id, _current_seed, _current_mode)
+	if _starfield_backdrop != null:
+		_starfield_backdrop.configure_seed(_current_level_id, _current_seed)
+		_starfield_backdrop.set_level_bounds(LevelBaseScript.compute_framing_bounds(_sim_controller.get_level_config()))
 	if _wind_field_overlay != null:
 		_wind_field_overlay.configure_level(_sim_controller.get_level_config())
 	if _gravity_field_overlay != null:
 		_gravity_field_overlay.configure_level(_sim_controller.get_level_config())
-	_manual_hint_label.visible = (_current_mode == SimControllerScript.MODE_MANUAL)
+	_sync_mode_ui()
 	_refresh_personal_best_label()
 	_refresh_v2_status_ui()
 	_frame_full_level(true)
@@ -1478,6 +1891,7 @@ func _refresh_v2_status_ui() -> void:
 		sec_done,
 		ghost_tag,
 	]
+	_v2_status_label.tooltip_text = _v2_status_label.text
 
 
 func _on_v2_state_changed() -> void:
@@ -1502,6 +1916,7 @@ func _get_v2_panel_context() -> Dictionary:
 func _refresh_personal_best_label() -> void:
 	if _pb_label != null and _save_v2 != null:
 		_pb_label.text = _save_v2.format_best_summary(_current_level_id, _current_mode, _current_seed)
+		_pb_label.tooltip_text = _pb_label.text
 
 
 func _snap_camera() -> void:
@@ -1514,6 +1929,9 @@ func _frame_full_level(snap: bool) -> void:
 	var vp_size: Vector2 = get_unobstructed_viewport_size()
 	var bounds: Rect2 = LevelBaseScript.compute_framing_bounds(_sim_controller.get_level_config())
 	_camera.frame_level_bounds(bounds, vp_size, snap)
+	if _starfield_backdrop != null:
+		_starfield_backdrop.set_level_bounds(bounds)
+	_sync_starfield_camera(vp_size)
 	_update_pad_arrow(vp_size)
 
 
@@ -1554,49 +1972,25 @@ func _on_telemetry_updated(tel: Dictionary) -> void:
 		mode_tag = "MANUAL [25% LIMIT]"
 	var cfg: Dictionary = _sim_controller.get_level_config()
 	var init_fuel: float = maxf(1e-6, _sim_controller.get_initial_fuel())
-	var cur_fuel: float = float(tel["fuel"])
-	var fuel_pct: float = clampf((cur_fuel / init_fuel) * 100.0, 0.0, 100.0)
 	var grav_tag: String = format_gravity_indicator(cfg, tel)
 	var wind_tag: String = format_wind_indicator(float(tel["wind_x"]), float(tel["wind_y"]))
-	var extra_line: String = ""
-	if bool(cfg.get("starts_on_launch_pad", false)):
-		extra_line = "\nLIFTOFF: %s  |  WIND ZONE: %s" % [
+	var craft_pos := Vector2(float(tel.get("pos_x", 0.0)), float(tel.get("pos_y", 0.0)))
+	var active_zone_kind: String = GravityFieldOverlayScript.find_active_zone_kind(craft_pos, cfg)
+	if _flight_hud != null:
+		_flight_hud.update_telemetry(
+			tel,
+			cfg,
+			mode_tag,
+			init_fuel,
+			grav_tag,
+			wind_tag,
 			_sim_controller.get_liftoff_state(),
-			str(cfg.get("wind_zone", "")).to_upper(),
-		]
-	_hud_label.text = (
-		"ALT: %6.1f  |  VX: %6.2f  |  VY: %6.2f  |  ANG: %6.1f°  |  %s\n"
-		+ "FUEL: %5.1f/%.0f (%4.0f%%)  |  HULL: %5.1f%%  |  %s  |  TICK: %d  |  %s%s"
-	) % [
-		float(tel["altitude"]),
-		float(tel["vx"]),
-		float(tel["vy"]),
-		float(tel["angle"]),
-		grav_tag,
-		cur_fuel,
-		init_fuel,
-		fuel_pct,
-		float(tel["hull_damage"]),
-		wind_tag,
-		int(tel["tick"]),
-		mode_tag,
-		extra_line,
-	]
+			active_zone_kind
+		)
 
-	if _hud_grav_badge != null:
-		var craft_pos := Vector2(float(tel.get("pos_x", 0.0)), float(tel.get("pos_y", 0.0)))
-		var active_zone_kind: String = GravityFieldOverlayScript.find_active_zone_kind(craft_pos, cfg)
-		if not active_zone_kind.is_empty():
-			_hud_grav_badge.visible = true
-			_hud_grav_badge.text = "GRAVITY FIELD [%s]: %s" % [GravityFieldOverlayScript.get_zone_label(active_zone_kind), grav_tag]
-			_hud_grav_badge.modulate = GravityFieldOverlayScript.get_zone_color(active_zone_kind, 1.0)
-		else:
-			_hud_grav_badge.visible = false
-			_hud_grav_badge.text = ""
-			_hud_grav_badge.modulate = GravityFieldOverlayScript.COLOR_DEFAULT
-
+	var sim_time_sec: float = float(int(tel["tick"])) / 60.0
 	if _wind_field_overlay != null:
-		_wind_field_overlay.update_time(float(int(tel["tick"])) / 60.0)
+		_wind_field_overlay.update_time(sim_time_sec)
 
 	var lander: RigidBody2D = _sim_controller.get_lander()
 	if lander != null and _camera != null and _sim_controller.is_running():
@@ -1621,18 +2015,25 @@ func _on_telemetry_updated(tel: Dictionary) -> void:
 
 func _on_vm_fault_recorded(fault: Dictionary) -> void:
 	_clear_error_highlights()
-	_highlight_error_line(int(fault["line"]))
+	var fault_line: int = int(fault["line"])
+	_highlight_error_line(fault_line)
+	_set_editor_diagnostic("FAULT T%d L%d [%s]: %s" % [
+		int(fault["tick"]),
+		fault_line,
+		str(fault["code"]),
+		str(fault["message"]),
+	], true, fault_line)
 	if _hud_fault_badge != null:
 		_hud_fault_badge.visible = true
 		_hud_fault_badge.text = "VM FAULT T%d L%d [%s]: %s" % [
 			int(fault["tick"]),
-			int(fault["line"]),
+			fault_line,
 			str(fault["code"]),
 			str(fault["message"]),
 		]
 	_push_console("[FAULT T%d L%d] %s: %s" % [
 		int(fault["tick"]),
-		int(fault["line"]),
+		fault_line,
 		str(fault["code"]),
 		str(fault["message"]),
 	])
@@ -1736,6 +2137,7 @@ func _on_run_finished(summary: Dictionary) -> void:
 
 	var idx: int = _level_ids.find(_current_level_id)
 	_summary_next_btn.visible = (idx >= 0 and idx + 1 < _level_ids.size() and is_level_accessible(_level_ids[idx + 1]))
+	_update_summary_modal_bounds()
 	_summary_modal.visible = true
 	_push_console("[FINISH] %s — Score %d | %s (seed=%d, ticks=%d)" % [
 		disp,
@@ -1886,3 +2288,6 @@ func _push_console(line: String) -> void:
 	if _console_output != null:
 		_console_output.text = "\n".join(_console_lines)
 		_console_output.scroll_vertical = _console_output.get_line_count()
+	if not is_console_open() and (line.begins_with("[COMPILE") or line.begins_with("[FAULT") or line.begins_with("[ERROR")):
+		_console_unread_errors += 1
+		_refresh_console_toggle_label()

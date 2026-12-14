@@ -72,6 +72,14 @@ func update_time(time_sec: float, force: bool = false) -> void:
 	queue_redraw()
 
 
+func is_static_display() -> bool:
+	return true
+
+
+func draws_calm_grid() -> bool:
+	return false
+
+
 func get_cells() -> Array[Dictionary]:
 	return _cells.duplicate(true)
 
@@ -154,27 +162,49 @@ static func evaluate_grid_cells(
 
 func _draw() -> void:
 	for cell in _cells:
-		var center: Vector2 = cell["godot_pos"]
+		# Never draw background grid dots in calm air so the procedural sky backdrop stays clean
 		if bool(cell["is_calm"]):
-			draw_circle(center, 2.0, Color(0.62, 0.74, 0.86, float(cell["alpha"])))
 			continue
 
+		var center: Vector2 = cell["godot_pos"]
 		var angle_rad: float = float(cell["angle"])
 		var length: float = float(cell["length"])
 		var line_w: float = float(cell["width"])
 		var intensity: float = float(cell["intensity"])
 		var alpha: float = float(cell["alpha"])
 
-		var base_color: Color = Color(0.42, 0.84, 0.98, alpha).lerp(Color(0.98, 0.76, 0.34, alpha), clampf((intensity - 0.55) / 0.45, 0.0, 1.0))
+		var warm_blend: float = clampf((intensity - 0.50) / 0.50, 0.0, 1.0)
+		var base_color: Color = Color(0.38, 0.84, 1.0, alpha).lerp(Color(1.0, 0.76, 0.30, alpha), warm_blend)
+		var tail_color := Color(base_color.r, base_color.g, base_color.b, alpha * 0.48)
 		var dir := Vector2(cos(angle_rad), sin(angle_rad))
 		var perp := Vector2(-dir.y, dir.x)
-		var tail: Vector2 = center - dir * (length * 0.5)
-		var tip: Vector2 = center + dir * (length * 0.5)
-		var head_len: float = clampf(length * 0.30, 5.0, 11.0)
-		var head_w: float = head_len * 0.55
+
+		# Static directional vector + strength-tiered chevrons (zero motion)
+		var tail: Vector2 = center - dir * (length * 0.48)
+		var tip: Vector2 = center + dir * (length * 0.52)
+		var head_len: float = clampf(length * 0.28, 5.0, 10.5)
+		var head_w: float = head_len * 0.56
 		var wing_l: Vector2 = tip - dir * head_len + perp * head_w
 		var wing_r: Vector2 = tip - dir * head_len - perp * head_w
 
+		# Subtle perpendicular anchor tick at tail + static shaft + primary chevron
+		draw_line(tail - perp * 2.4, tail + perp * 2.4, tail_color, 1.1, true)
 		draw_line(tail, tip, base_color, line_w, true)
 		draw_line(tip, wing_l, base_color, line_w, true)
 		draw_line(tip, wing_r, base_color, line_w, true)
+
+		# Static strength-tier chevrons (2 chevrons >= 45%, 3 chevrons >= 78%)
+		if intensity >= 0.45:
+			var tip2: Vector2 = tip - dir * (head_len * 0.85)
+			var w2_l: Vector2 = tip2 - dir * (head_len * 0.72) + perp * (head_w * 0.84)
+			var w2_r: Vector2 = tip2 - dir * (head_len * 0.72) - perp * (head_w * 0.84)
+			var col2 := Color(base_color.r, base_color.g, base_color.b, alpha * 0.78)
+			draw_line(tip2, w2_l, col2, maxf(1.2, line_w * 0.86), true)
+			draw_line(tip2, w2_r, col2, maxf(1.2, line_w * 0.86), true)
+		if intensity >= 0.78:
+			var tip3: Vector2 = tip - dir * (head_len * 1.65)
+			var w3_l: Vector2 = tip3 - dir * (head_len * 0.65) + perp * (head_w * 0.72)
+			var w3_r: Vector2 = tip3 - dir * (head_len * 0.65) - perp * (head_w * 0.72)
+			var col3 := Color(base_color.r, base_color.g, base_color.b, alpha * 0.58)
+			draw_line(tip3, w3_l, col3, maxf(1.1, line_w * 0.78), true)
+			draw_line(tip3, w3_r, col3, maxf(1.1, line_w * 0.78), true)

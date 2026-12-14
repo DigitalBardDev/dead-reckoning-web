@@ -84,6 +84,15 @@ func configure_level(level_config: Dictionary, grid_spacing: float = DEFAULT_GRI
 	queue_redraw()
 
 
+func update_time(_time_sec: float) -> void:
+	# Gravity field indicators are intentionally static (no animated arrow motion).
+	pass
+
+
+func is_static_display() -> bool:
+	return true
+
+
 func get_cells() -> Array[Dictionary]:
 	return _cells.duplicate(true)
 
@@ -154,25 +163,46 @@ static func build_gravity_cells(level_config: Dictionary, grid_spacing: float = 
 
 func _draw() -> void:
 	for cell in _cells:
-		var center: Vector2 = cell["godot_pos"]
-		var draw_color: Color = cell["color"]
 		if bool(cell["is_calm"]):
-			draw_circle(center, 2.5, draw_color)
 			continue
 
+		var center: Vector2 = cell["godot_pos"]
+		var draw_color: Color = cell["color"]
 		var angle_rad: float = float(cell["angle"])
 		var length: float = float(cell["length"])
 		var line_w: float = float(cell["width"])
+		var intensity: float = float(cell["intensity"])
+		var alpha: float = float(cell["alpha"])
 
 		var dir := Vector2(cos(angle_rad), sin(angle_rad))
 		var perp := Vector2(-dir.y, dir.x)
-		var tail: Vector2 = center - dir * (length * 0.5)
-		var tip: Vector2 = center + dir * (length * 0.5)
-		var head_len: float = clampf(length * 0.30, 5.0, 11.0)
-		var head_w: float = head_len * 0.55
+
+		# Static directional gravity chevron glyph scaled by pull strength (zero motion)
+		var tail: Vector2 = center - dir * (length * 0.46)
+		var tip: Vector2 = center + dir * (length * 0.50)
+		var head_len: float = clampf(length * 0.30, 5.2, 10.5)
+		var head_w: float = head_len * 0.56
 		var wing_l: Vector2 = tip - dir * head_len + perp * head_w
 		var wing_r: Vector2 = tip - dir * head_len - perp * head_w
+		var soft_tail_col := Color(draw_color.r, draw_color.g, draw_color.b, alpha * 0.52)
 
+		draw_line(tail - perp * 2.6, tail + perp * 2.6, soft_tail_col, 1.2, true)
 		draw_line(tail, tip, draw_color, line_w, true)
 		draw_line(tip, wing_l, draw_color, line_w, true)
 		draw_line(tip, wing_r, draw_color, line_w, true)
+
+		# Static strength-tier chevrons (2 chevrons >= 38%, 3 chevrons >= 72%)
+		if intensity >= 0.38:
+			var tip2: Vector2 = tip - dir * (head_len * 0.86)
+			var w2_l: Vector2 = tip2 - dir * (head_len * 0.72) + perp * (head_w * 0.84)
+			var w2_r: Vector2 = tip2 - dir * (head_len * 0.72) - perp * (head_w * 0.84)
+			var col2 := Color(draw_color.r, draw_color.g, draw_color.b, alpha * 0.78)
+			draw_line(tip2, w2_l, col2, maxf(1.2, line_w * 0.86), true)
+			draw_line(tip2, w2_r, col2, maxf(1.2, line_w * 0.86), true)
+		if intensity >= 0.72:
+			var tip3: Vector2 = tip - dir * (head_len * 1.66)
+			var w3_l: Vector2 = tip3 - dir * (head_len * 0.65) + perp * (head_w * 0.72)
+			var w3_r: Vector2 = tip3 - dir * (head_len * 0.65) - perp * (head_w * 0.72)
+			var col3 := Color(draw_color.r, draw_color.g, draw_color.b, alpha * 0.58)
+			draw_line(tip3, w3_l, col3, maxf(1.1, line_w * 0.78), true)
+			draw_line(tip3, w3_r, col3, maxf(1.1, line_w * 0.78), true)

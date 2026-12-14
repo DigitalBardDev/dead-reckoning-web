@@ -36,6 +36,9 @@ func run_all(tree_root: Window = null) -> Dictionary:
 	_run_test("personal_bests_save_load_ranking_and_corrupt_recovery", _test_personal_bests_save_load_ranking_and_corrupt_recovery)
 	_run_test("main_ui_receipt_copy_inline_verify_load_and_pb", func(): _test_main_ui_receipt_copy_inline_verify_load_and_pb(tree_root))
 	_run_test("main_ui_mounts_wires_qa_bridge_and_verifies_run", func(): _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root))
+	_run_test("pass1_hud_layout_drawers_and_readability", func(): _test_pass1_hud_layout_drawers_and_readability(tree_root))
+	_run_test("pass2_bottom_bar_editor_ergonomics_and_modals", func(): _test_pass2_bottom_bar_editor_ergonomics_and_modals(tree_root))
+	_run_test("pass3_procedural_starfield_and_hazard_visuals", func(): _test_pass3_procedural_starfield_and_hazard_visuals(tree_root))
 
 	return {
 		"tests_run": _tests_run,
@@ -798,3 +801,279 @@ func _test_main_ui_mounts_wires_qa_bridge_and_verifies_run(tree_root: Window) ->
 	ui.free()
 	_remove_user_file(tmp_pb)
 	_remove_user_file(tmp_pb + ".save_v2.json")
+
+
+func _test_pass1_hud_layout_drawers_and_readability(tree_root: Window) -> void:
+	# Arrange
+	var tmp_save: String = "user://test_tier1_pass1_layout_save_v2.json"
+	_remove_user_file(tmp_save)
+	var ui: Control = MainUiScene.instantiate()
+	_assert_true(ui != null, "MainUi must instantiate for Pass 1 layout test")
+	if ui == null:
+		return
+	ui.set_save_v2_path(tmp_save)
+	if tree_root != null:
+		tree_root.add_child(ui)
+
+	var hud: Control = ui.get_flight_hud()
+	var ctrl: Node2D = ui.get_simulation_controller()
+	_assert_true(hud != null, "MainUi must mount FlightHud inside flight viewport")
+	if hud == null:
+		if tree_root != null:
+			tree_root.remove_child(ui)
+		ui.free()
+		_remove_user_file(tmp_save)
+		return
+
+	# Act 1: Collapse editor drawer and verify mission/level/mode/panel controls stay accessible
+	ui.set_editor_open(false)
+	var editor_closed_accessible: bool = (
+		ui._tier_select.is_visible_in_tree()
+		and ui._level_select.is_visible_in_tree()
+		and ui._mode_select.is_visible_in_tree()
+		and ui._seed_spin.is_visible_in_tree()
+		and ui._upgrades_btn.is_visible_in_tree()
+		and ui._leaderboard_btn.is_visible_in_tree()
+		and ui._save_json_btn.is_visible_in_tree()
+		and ui._pb_label.is_visible_in_tree()
+		and ui._v2_status_label.is_visible_in_tree()
+	)
+	ui.set_editor_open(true)
+
+	# Act 2: Toggle collapsible console drawer while logging to buffer
+	ui._push_console("[TEST] Pass1 console retention check")
+	ui.set_console_open(false)
+	var console_closed_state: bool = not ui.is_console_open()
+	var lines_while_closed: Array[String] = ui.get_console_lines()
+	ui.set_console_open(true)
+	var console_reopened_state: bool = ui.is_console_open()
+
+	# Act 3: Verify sandbox badge and attitude dial on directional wall-pad level (H01)
+	var sandbox_hidden_default: bool = not ui._sandbox_badge.visible
+	ui.set_sandbox_unlock_active(true)
+	var sandbox_visible_when_active: bool = ui._sandbox_badge.visible
+	_assert_true(ui.select_v2_level("H01"), "H01 selectable under sandbox unlock")
+	var metrics: Dictionary = hud.get_layout_metrics()
+
+	# Check manual hint pill visibility tracks mode cleanly
+	ui._mode_select.select(0)
+	ui._on_mode_selected(0)
+	var manual_hint_shown: bool = bool(hud.get_layout_metrics()["manual_hint_visible"])
+	ui._mode_select.select(1)
+	ui._on_mode_selected(1)
+	var manual_hint_hidden: bool = not bool(hud.get_layout_metrics()["manual_hint_visible"])
+
+	# Inspect lander orientation visuals & landing pad approach cue
+	var lander: RigidBody2D = ctrl.get_lander()
+	var has_craft_orientation_cues: bool = (
+		lander != null
+		and lander.get_node_or_null("Visuals/NoseBeacon") != null
+		and lander.get_node_or_null("Visuals/CockpitVisor") != null
+		and lander.get_node_or_null("Visuals/HullOutline") != null
+	)
+	var level_node: Node2D = ctrl._level_node
+	var pad_node: Node = level_node.get_node_or_null("LandingPad") if level_node != null else null
+	var has_pad_approach_cues: bool = (
+		pad_node != null
+		and pad_node.get_node_or_null("ApproachLane") != null
+		and pad_node.get_node_or_null("ApproachChevron") != null
+	)
+
+	# Assert
+	_assert_true(editor_closed_accessible, "Level, mode, seed, panel buttons, PB, and v2 status must remain accessible when Editor drawer is closed")
+	_assert_true(console_closed_state and console_reopened_state, "Console drawer must collapse and expand cleanly")
+	_assert_true("\n".join(lines_while_closed).contains("Pass1 console retention check"), "Collapsing console must retain buffered logs")
+	_assert_true(sandbox_hidden_default and sandbox_visible_when_active, "Sandbox badge must reflect sandbox unlock state")
+	_assert_eq(int(metrics["mouse_filter"]), Control.MOUSE_FILTER_IGNORE, "FlightHud root must remain mouse-transparent")
+	_assert_eq(int(metrics["top_left_mouse_filter"]), Control.MOUSE_FILTER_IGNORE, "Top-left HUD card must remain mouse-transparent")
+	_assert_eq(int(metrics["top_right_mouse_filter"]), Control.MOUSE_FILTER_IGNORE, "Top-right HUD cluster must remain mouse-transparent")
+	_assert_true(absf(float(metrics["attitude_dial_pad_deg"])) > 45.0, "Attitude dial must track wall-pad orientation on H01")
+	_assert_true(is_equal_approx(float(metrics["fuel_bar_value"]), 100.0), "Fuel gauge must start at 100% on level preview")
+	_assert_true(is_equal_approx(float(metrics["hull_bar_value"]), 100.0), "Hull integrity gauge must start at 100% on level preview")
+	_assert_true(manual_hint_shown and manual_hint_hidden, "Manual controls hint pill must toggle cleanly with Manual/Autopilot mode")
+	_assert_true(has_craft_orientation_cues, "Lander visuals must expose NoseBeacon, CockpitVisor, and HullOutline")
+	_assert_true(has_pad_approach_cues, "LandingPad must expose ApproachLane and ApproachChevron directional cues")
+
+	# Teardown
+	if tree_root != null:
+		tree_root.remove_child(ui)
+	ui.free()
+	_remove_user_file(tmp_save)
+
+
+func _test_pass2_bottom_bar_editor_ergonomics_and_modals(tree_root: Window) -> void:
+	# Arrange
+	var tmp_save: String = "user://test_tier1_pass2_ux_save_v2.json"
+	_remove_user_file(tmp_save)
+	var ui: Control = MainUiScene.instantiate()
+	_assert_true(ui != null, "MainUi must instantiate for Pass 2 UX test")
+	if ui == null:
+		return
+	ui.set_save_v2_path(tmp_save)
+	if tree_root != null:
+		tree_root.add_child(ui)
+
+	# Act 1: Bottom status bar overrun & tooltip sync
+	var pb_overrun: int = ui._pb_label.text_overrun_behavior
+	var pb_tooltip_matches: bool = ui._pb_label.tooltip_text == ui._pb_label.text
+	var v2_tooltip_matches: bool = ui._v2_status_label.tooltip_text == ui._v2_status_label.text
+
+	# Act 2: Editor horizontal scroll default + Wrap toggle + cursor label + inline diagnostic + collapsed console error badge
+	var wrap_default_off: bool = not ui.is_code_wrap_enabled()
+	ui.set_code_wrap_enabled(true)
+	var wrap_toggled_on: bool = ui.is_code_wrap_enabled()
+	ui.set_code_wrap_enabled(false)
+	var wrap_toggled_off: bool = not ui.is_code_wrap_enabled()
+	var cursor_text: String = ui.get_editor_cursor_text()
+
+	ui.set_console_open(false)
+	var bridge = ui.get_web_bridge()
+	var bad_compile: Dictionary = bridge.qa_load_script("fn on_tick() {\n\tlet bad = +\n}")
+	var diag_on_err: String = ui.get_editor_diagnostic_text()
+	var collapsed_badge_text: String = ui._console_toggle_btn.text
+	ui.set_console_open(true)
+	var reopened_badge_text: String = ui._console_toggle_btn.text
+	var ok_compile: Dictionary = bridge.qa_load_script("fn on_tick() {\n\tset_thrust(0.2, 0.0, 0.0, 0.0, 0.0)\n}\n")
+	var diag_on_ok: String = ui.get_editor_diagnostic_text()
+
+	# Act 3: Upgrades, Save JSON, Leaderboard, and Summary modal hierarchy & bounds
+	var panels = ui.get_v2_panels()
+	panels.open_upgrades()
+	var upg_state: Dictionary = panels.get_panel_layout_state()
+	panels.open_save_json()
+	var save_state: Dictionary = panels.get_panel_layout_state()
+	panels.open_leaderboard()
+	var lb_state: Dictionary = panels.get_panel_layout_state()
+	panels.close_all()
+	var summary_width: float = ui._summary_modal.offset_right - ui._summary_modal.offset_left
+
+	# Assert
+	_assert_eq(pb_overrun, TextServer.OVERRUN_TRIM_ELLIPSIS, "Bottom PB label must use ellipsis overrun instead of hard character clipping")
+	_assert_true(pb_tooltip_matches, "Bottom PB label tooltip must mirror full PB text")
+	_assert_true(v2_tooltip_matches, "Bottom v2 status label tooltip must mirror full status text")
+	_assert_true(wrap_default_off and wrap_toggled_on and wrap_toggled_off, "Code editor must default to horizontal scroll and toggle soft wrap cleanly")
+	_assert_true(cursor_text.contains("Ln ") and cursor_text.contains("Col "), "Editor status bar must display cursor line/column")
+	_assert_true(not bool(bad_compile["ok"]), "Malformed script must fail compile")
+	_assert_true(diag_on_err.contains("L2:"), "Editor diagnostic strip must surface compile error line inline")
+	_assert_true(collapsed_badge_text.contains("!"), "Collapsed console toggle must badge unread compile/fault errors")
+	_assert_true(not reopened_badge_text.contains("!"), "Opening console must clear unread error badge")
+	_assert_true(bool(ok_compile["ok"]) and diag_on_ok == "Compiled OK", "Clean compile must reset editor diagnostic strip")
+	_assert_true(bool(upg_state["upgrades_visible"]) and int(upg_state["upgrades_card_count"]) == 8, "Upgrades modal must render all 8 capability cards")
+	_assert_true(float(upg_state["upgrades_width"]) >= 400.0 and float(upg_state["upgrades_width"]) <= 620.0, "Upgrades modal width must stay responsively bounded")
+	_assert_true(bool(save_state["save_visible"]) and bool(lb_state["leaderboard_visible"]), "Save JSON and Leaderboard modals must open cleanly")
+	_assert_true(not panels.is_any_panel_open(), "close_all() must close all v2 modal panels")
+	_assert_true(summary_width >= 360.0 and summary_width <= 560.0, "Run summary modal width must clamp cleanly inside playfield")
+	_assert_true(ui._summary_modal.anchor_top >= 0.0 and ui._summary_modal.anchor_bottom <= 1.0 and ui._summary_modal.offset_bottom <= 0.0, "Run summary modal vertical anchors stay strictly inside playfield")
+
+	# Teardown
+	if tree_root != null:
+		tree_root.remove_child(ui)
+	ui.free()
+	_remove_user_file(tmp_save)
+
+
+func _test_pass3_procedural_starfield_and_hazard_visuals(tree_root: Window) -> void:
+	# Arrange
+	var tmp_save: String = "user://test_tier1_pass3_visuals_save_v2.json"
+	_remove_user_file(tmp_save)
+	var ui: Control = MainUiScene.instantiate()
+	_assert_true(ui != null, "MainUi must instantiate for Pass 3 procedural visuals test")
+	if ui == null:
+		return
+	ui.set_save_v2_path(tmp_save)
+	if tree_root != null:
+		tree_root.add_child(ui)
+
+	var stars: Node2D = ui.get_starfield_backdrop()
+	var wind_ov: Node2D = ui.get_wind_field_overlay()
+	var grav_ov: Node2D = ui.get_gravity_field_overlay()
+	var ctrl: Node2D = ui.get_simulation_controller()
+	_assert_true(stars != null, "MainUi must mount StarfieldBackdrop inside viewport")
+	if stars == null:
+		if tree_root != null:
+			tree_root.remove_child(ui)
+		ui.free()
+		_remove_user_file(tmp_save)
+		return
+
+	# Act 1: Deterministic per-seed starfield & multi-layer parallax
+	stars.set_camera_state(Vector2.ZERO, 1.0, Vector2(800.0, 560.0))
+	stars.configure_seed("E01", 101)
+	var sum_a1: Dictionary = stars.get_layer_summary()
+	stars.configure_seed("E01", 202)
+	var sum_b: Dictionary = stars.get_layer_summary()
+	stars.configure_seed("E01", 101)
+	var sum_a2: Dictionary = stars.get_layer_summary()
+
+	var far_before: Vector2 = stars.compute_layer_star_world_pos(0, 0)
+	var near_before: Vector2 = stars.compute_layer_star_world_pos(2, 0)
+	stars.set_camera_state(Vector2(200.0, -100.0), 1.0, Vector2(800.0, 560.0))
+	var far_after: Vector2 = stars.compute_layer_star_world_pos(0, 0)
+	var near_after: Vector2 = stars.compute_layer_star_world_pos(2, 0)
+	var far_screen_delta: float = absf((far_after.x - 200.0) - far_before.x)
+	var near_screen_delta: float = absf((near_after.x - 200.0) - near_before.x)
+
+	# Act 2: Inspect dense all-hazard EX05 procedural visuals (obstacles, doors, gravity, wind, turrets)
+	ui.set_sandbox_unlock_active(true)
+	_assert_true(ui.select_v2_level("EX05", 505), "EX05 selectable under sandbox unlock for Pass 3 check")
+	var ex05_node: Node2D = ctrl._level_node
+	var has_wind_col: bool = ex05_node != null and ex05_node.get_node_or_null("WindZoneOverlay") != null
+	var obs_panel_count: int = 0
+	var door_vis_count: int = 0
+	var turret_vis_count: int = 0
+	if ex05_node != null:
+		for child in ex05_node.get_children():
+			if child.name.begins_with("Obstacle_") and child.get_node_or_null("ObstaclePanelVisual") != null:
+				obs_panel_count += 1
+			elif child.name.begins_with("TimedDoor_") and child.get_node_or_null("BlastDoorVisual") != null:
+				door_vis_count += 1
+			elif child.name.begins_with("Turret_") and child.get_node_or_null("TurretEmplacementVisual") != null:
+				turret_vis_count += 1
+
+	# Check turret telegraph charge rises right before a firing tick
+	var max_telegraph_charge: float = 0.0
+	if ex05_node != null and not ex05_node._turret_visuals.is_empty():
+		var t0_entry: Dictionary = ex05_node._turret_visuals[0]
+		var fire_tick: int = int(t0_entry["initial_delay_ticks"])
+		var empty_projs: Array[Dictionary] = []
+		var empty_turrets: Array[Dictionary] = []
+		ex05_node.update_hazards(maxi(0, fire_tick - 2), empty_projs, {}, empty_turrets)
+		var t0_vis = t0_entry["turret_vis"]
+		if t0_vis != null:
+			max_telegraph_charge = float(t0_vis.charge_ratio)
+
+	# Act 3: Inspect M02 switch beacon + tether
+	_assert_true(ui.select_v2_level("M02", 202), "M02 selectable under sandbox unlock for switch beacon check")
+	var m02_node: Node2D = ctrl._level_node
+	var sw_root: Node = m02_node.get_node_or_null("SwitchTrigger_m02_door_1") if m02_node != null else null
+	var has_switch_beacon: bool = (
+		sw_root != null
+		and sw_root.get_node_or_null("SwitchBeaconVisual") != null
+		and sw_root.get_node_or_null("SwitchTether_m02_door_1") != null
+	)
+
+	# Assert
+	_assert_true(stars.z_index < wind_ov.z_index, "StarfieldBackdrop must draw behind wind and gravity overlays")
+	_assert_eq(int(sum_a1["stream_seed"]), int(sum_a2["stream_seed"]), "Starfield stream seed must be deterministic for identical (level_id, seed)")
+	_assert_eq(sum_a1["first_star_pos"], sum_a2["first_star_pos"], "Starfield positions must be deterministic for identical (level_id, seed)")
+	_assert_true(int(sum_a1["stream_seed"]) != int(sum_b["stream_seed"]), "Different seeds must yield distinct starfield streams")
+	_assert_true(not str(sum_a1.get("palette_name", "")).is_empty(), "Procedural sky backdrop must pick a deterministic palette")
+	_assert_true(int(sum_a1.get("sky_band_count", 0)) >= 12, "Procedural sky backdrop must render smooth opaque horizon bands")
+	_assert_true(int(sum_a1.get("nebula_count", 0)) >= 4 and int(sum_a1.get("ridge_points", 0)) >= 16, "Procedural sky backdrop must generate nebula ribbons and horizon ridge")
+	_assert_true(wind_ov.is_static_display() and not wind_ov.draws_calm_grid(), "WindFieldOverlay must render static indicators and hide calm background grid dots")
+	_assert_true(grav_ov != null and grav_ov.is_static_display(), "GravityFieldOverlay must render static directional indicators")
+	var expected_m02_bounds: Rect2 = LevelBaseScript.compute_framing_bounds(ctrl.get_level_config())
+	_assert_true(Rect2(stars.get_layer_summary()["level_bounds"]).is_equal_approx(expected_m02_bounds), "Sky backdrop bounds must align cleanly with active level framing bounds")
+	_assert_true(near_screen_delta > far_screen_delta + 10.0, "Near parallax layer must shift more on screen than far layer")
+	_assert_true(has_wind_col, "EX05 must mount procedural WindZoneOverlay")
+	_assert_true(obs_panel_count >= 2, "EX05 obstacles must mount ObstaclePanelVisual")
+	_assert_true(door_vis_count >= 1, "EX05 timed doors must mount BlastDoorVisual")
+	_assert_true(turret_vis_count >= 1, "EX05 turrets must mount TurretEmplacementVisual")
+	_assert_true(max_telegraph_charge > 0.7, "TurretEmplacementVisual must telegraph firing charge before firing tick (got %.2f)" % max_telegraph_charge)
+	_assert_true(has_switch_beacon, "M02 SwitchTrigger must mount SwitchBeaconVisual and SwitchTether")
+
+	# Teardown
+	if tree_root != null:
+		tree_root.remove_child(ui)
+	ui.free()
+	_remove_user_file(tmp_save)
